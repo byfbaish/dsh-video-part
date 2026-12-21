@@ -1,6 +1,6 @@
 {
-  "name": "dsh-video-url",
-  "version": "0.1.2",
+  "name": "dsh-video-part",
+  "version": "0.2.0",
   "description": "Native video_url input for DeepSeek Harness: video attachments and @mentions become real video_url content parts on the wire. No proxy, no provider settings changes.",
   "type": "module",
   "main": "src/index.js",

@@ -1,4 +1,4 @@
-# dsh-video-url
+# dsh-video-part
 
 Native `video_url` input for [DeepSeek Harness](https://dsh.so) — video attachments and `@path` mentions become real `video_url` content parts on the wire. No proxy, no provider settings changes.
 
@@ -25,7 +25,7 @@ Provider configuration is never modified, so any gateway that passes `video_url`
 ## Install
 
 ```
-dsh plugin add github:<you>/dsh-video-url
+dsh plugin add github:<you>/dsh-video-part
 ```
 
 or copy this folder into your profile's `node_modules` and let the bundle's `cordis.patch.yml` register the module row.
@@ -54,6 +54,22 @@ Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at
 - Only the OpenAI Chat Completions wire shape is supported. Tool results nested inside a Messages-API `tool_result.content` array are not rewritten (a video handle inside a tool result would be missed). The current desktop-profile main path (pi-ai openai-completions) is covered.
 - String bodies and `Request` objects are intercepted (the Request path clones, rewrites, and rebuilds the Request; a non-cloneable or unreadable body passes through untouched).
 - Absolute-path `@` mentions are read as given (they can point anywhere on disk). Set `restrictToWorkdir: true` to refuse mentions outside the working-directory subtree.
+
+## 中文说明
+
+一句话：把 DSH 消息里的视频附件与 `@路径` 提及，改写成出线请求里真正的 `video_url` content part，让模型**原生直读视频**——不用代理、不改 provider 配置、不抽帧、不需要 ffmpeg。
+
+**原理**：包装宿主出线 `fetch`（字符串 body 与 `Request` 对象两种形态都拦截），扫描请求体里的两类视频引用——dsh-llm 为上传附件生成的文件句柄文本、编辑器的 `@路径` / `@"路径"` 提及——读原始字节内联为 `data:<mime>;base64,…` 的 `video_url` part；同一文件按内容摘要去重只附一次；并向模型注入一条 system 提示「直接看视频，别跑 ffmpeg」。provider 配置一字不改，所以 Magpie 这类会复写配置的网关也能用。
+
+**安装**：见上；装完重启 DSH。
+
+**配置**：全部可选——`maxInlineBytes`（内联上限，默认 128 MiB）、`onlyModels`（只对指定模型生效，默认全部）、`workdir` / `restrictToWorkdir`（相对提及的解析基准与是否限制在工作目录内）、`debug`（记录每次改写决策）。
+
+**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-url.log` 启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
+
+**边界**：仅支持 OpenAI Chat Completions 线格式；Messages API 里嵌套的 `tool_result` 不递归改写；宿主若把出线改到别处，包装器静默失效（不报错）。
+
+**与 dsh-video-input 的区别**：那个插件是**旁路代读**——模型调工具，视频发给另配的视频端点，拿回文字答案；本插件是**主路原生解码**——视频随消息进入主对话请求，由主模型直接读。两者互补，不冲突。
 
 ## Attribution
 
