@@ -9,11 +9,11 @@
 - [x] 5. 豆包评审（W159，DeepSeek V4.1 Flash）：18 条发现。处置——已修 14 条：Config 改 Standard Schema（cordis 4.2 只认此形态）、句柄正则收尾放宽（对照宿主 dsh-llm fileHandleText 实文验证：路径后还有解释性后缀）、`ctx.on('dispose')`→`ctx.effect`、fetch 包装照搬 vision-router 完整生命周期（WeakMap＋live descriptor＋属性比对）、去重改 realpath 键且先查后读、单次读取同缓冲校验、无视频不注提示、提示并入首条 system、mention 左边界＋迭代截尾、配置逐键校验、ctx.logger、空内容防护、非视频句柄不计 unmatched。文档化 3 条：tool_result 嵌套不递归（只支持 OpenAI chat 形状）、body 仅字符串、绝对路径提及默认放行（新增 `restrictToWorkdir` 可收紧）。冒烟测试升级为 10 项断言（含宿主原样句柄文本、括号尾缀、去重、提示合并、超限拒绝、零副作用），全过。
 - [x] 5b. 豆包复评第二轮（W160）：核销第一轮 14 修（12 到位、2 修漏），新开 N1–N9；九条全修于 `e0e7f80`，冒烟升级 17 项全过
 - [x] 5c. 豆包终评第三轮（W162）：N1–N9 逐条核销 9/9 修到位、无阻塞项，结论「**可实机**」；另留三条不阻塞小提示（盘符根双分隔符、首条 system content 非字符串、摘要 8 位碰撞——均实机后再议）
-- [~] 6. 实机验证（进行中）：
+- [x] 6. 实机验证（**已过**，2026-12-21 14:0x）：
   - 0.1.0 装进 profile 后 W163 实机判据未过（管家跟班只拿到路径、用 PyAV 抽帧）；
   - 0.1.1 加常开 hook log（`~/.dsh/logs/video-url.log`）定位根因：宿主 pi-ai 出线是 `fetch(Request)`、`init.body` 为 undefined（hook log 实证 `bodyType=undefined`），只改字符串 body 的分支被静默跳过——即评审第 17 条文档化局限实锤为主路；
   - 0.1.2 增加 Request 对象分支（clone→改写→重建 Request，保留 signal），冒烟 18 项全过；重启后 hook log 已见 `form=request` 记录；
-  - 待办：W166 实机重测（带 @视频 问画面＋自述直读/调工具）→ 过则勾销本项。
+  - **W166 实机重测通过**：管家跟班自述 **A——直接收到视频内容**（10 张带时间戳画面帧 0.3s–9.8s 原生到达），本轮未调任何抽帧工具；对照 W163/W165（Request 修复前均为 B：只拿路径＋PyAV 抽帧），A/B 之差恰隔离出 0.1.2 Request 分支这一修复。hook log 同步实证真机出线 `form=request` 被改写并附 `media=[xixi_seg1_00001_.mp4, 2659992B, video/mp4]`。端到端链路（@视频 → video_url → 端点视觉管线 → 模型直读）打通。
 - [ ] 7. README 补中文说明（可选，视开源需要）
 - [ ] 8. 推 GitHub：仓库名与可见性由主人拍板后才 push
 
