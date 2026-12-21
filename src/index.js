@@ -23,7 +23,31 @@
 
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+
+/**
+ * Always-on hook log (independent of `debug`): ctx.logger has no confirmed
+ * on-disk sink on this host, so live verification needs a file we can read.
+ * Best effort — any failure here must never affect the request path.
+ */
+function makeFileLogger() {
+  const candidates = [
+    path.join(os.homedir(), '.dsh', 'logs', 'video-url.log'),
+    path.join(os.tmpdir(), 'dsh-video-url.log'),
+  ]
+  for (const file of candidates) {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true })
+      appendFileSync(file, `--- hook log start ${new Date().toISOString()} pid=${process.pid} ---\n`)
+      return (msg) => {
+        try { appendFileSync(file, `${new Date().toISOString()} ${msg}\n`) } catch { /* ignore */ }
+      }
+    } catch { /* try next candidate */ }
+  }
+  return () => {}
+}
 
 export const name = 'video-url'
 export const inject = ['llm']
@@ -600,7 +624,12 @@ export function apply(ctx, config = {}) {
     typeof ctx?.logger === 'function'
       ? ctx.logger('video-url')
       : { info: (msg) => console.log(`[video-url] ${msg}`) }
-  const log = merged.debug ? (msg) => logger.info(msg) : () => {}
+  const fileLog = makeFileLogger()
+  const log = (msg) => {
+    fileLog(msg)
+    if (merged.debug) logger.info(msg)
+  }
+  log(`apply: pid=${process.pid} debug=${String(merged.debug)} maxInlineBytes=${String(merged.maxInlineBytes)} onlyModels=${JSON.stringify(merged.onlyModels)}`)
 
   // Capture the pre-install fetch once; the fallback must never be the
   // wrapper itself (self-recursion when fetch is missing or non-configurable).
@@ -610,6 +639,12 @@ export function apply(ctx, config = {}) {
 
   const wrapped = async function videoUrlFetch(input, init) {
     const body = init?.body
+    try {
+      let url = ''
+      if (typeof input === 'string') url = input
+      else if (input && typeof input.url === 'string') url = input.url
+      fileLog(`fetch seen: url=${url.slice(0, 120)} bodyType=${typeof body}${typeof body === 'string' ? ` len=${body.length}` : ''}`)
+    } catch { /* never affect the request */ }
     if (typeof body === 'string' && body.includes('messages')) {
       try {
         const parsed = JSON.parse(body)
