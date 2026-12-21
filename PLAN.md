@@ -16,9 +16,9 @@
   - **W166 实机重测通过**：管家跟班自述 **A——直接收到视频内容**（10 张带时间戳画面帧 0.3s–9.8s 原生到达），本轮未调任何抽帧工具；对照 W163/W165（Request 修复前均为 B：只拿路径＋PyAV 抽帧），A/B 之差恰隔离出 0.1.2 Request 分支这一修复。hook log 同步实证真机出线 `form=request` 被改写并附 `media=[xixi_seg1_00001_.mp4, 2659992B, video/mp4]`。端到端链路（@视频 → video_url → 端点视觉管线 → 模型直读）打通。
 - [x] 7. README 补中文说明：已加「中文说明」章节（2026-12-21）
 - [x] 7b. 改名与脱敏（2026-12-21，0.2.0）：主人拍板仓库名 `dsh-video-part`、**public**。包名/模块 id/目录/profile 依赖同步改名；脱敏自查——全仓无私人姓名，私人盘符路径仅本文件一处（已泛化），smoke-test 的 `127.0.0.1:3425` 为示例端点；`.gitignore` 修复缺换行并把 3 个 .tgz 移出 git 跟踪
-- [x] 8. 豆包顾问发版前终检（W169，HEAD `d85b8b1`）：结论「修后再推」，三条阻塞——①git 历史里残留私人盘符路径（`the initial local repo`）与三个旧 tarball blob（脱敏只做了 HEAD）②旧名残留（LICENSE 署名行、src 的 export name / vendor / logger / effect / 日志 slug）③README 三处措辞与实现不符（SHA-256 校验时点、hint 是并入非前插、去重＝路径键＋内容摘要双键）
+- [x] 8. 豆包顾问发版前终检（W169，HEAD `d85b8b1`）：结论「修后再推」，三条阻塞——①git 历史里残留私人盘符路径（旧名 dsh-video-url 的本地仓路径）与三个旧 tarball blob（脱敏只做了 HEAD）②旧名残留（LICENSE 署名行、src 的 export name / vendor / logger / effect / 日志 slug）③README 三处措辞与实现不符（SHA-256 校验时点、hint 是并入非前插、去重＝路径键＋内容摘要双键）
 - [x] 8a. 0.2.1 修复（2026-12-21）：新增 `enabled` 总开关（主人要求，仿 vision-router 开关语义；`false` 时完全不装包装器，冒烟新增 J 组 2 断言）；身份字符串统一为 `video-part`（export name / vendor / ctx.logger / effect 标签 / 错误文案 / 日志文件改名 `video-part.log`）；README 三处措辞修正；LICENSE 署名行改 `dsh-video-part contributors`
-- [ ] 8b. 交管家 push：先重写历史脱敏（历史里旧路径＋旧 tarball blob；团队规矩＝扫描脚本＋pre-commit 钩子只拦新增）→ README `github:<you>` 占位换真实 owner → 推 public 仓 `dsh-video-part`
+- [x] 8b. 交管家 push：先重写历史脱敏（历史里旧路径＋旧 tarball blob；团队规矩＝扫描脚本＋pre-commit 钩子只拦新增）→ README `github:<you>` 占位换真实 owner → 推 public 仓 `dsh-video-part`
 
 ## 已知风险（开源前须向用户说明的）
 
