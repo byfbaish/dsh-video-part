@@ -11,7 +11,7 @@
 //   F. zero side effects on a video-free request (body byte-identical).
 // Run: node scripts/smoke-test.mjs <video-file>
 import { createHash } from 'node:crypto'
-import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { apply } from '../src/index.js'
@@ -44,18 +44,58 @@ function check(label, ok) {
   if (!ok) failures += 1
 }
 
-async function run(bodyObj, config) {
+async function seedSessionOn(sessionId) {
+  try {
+    const prev = JSON.parse(await readFile(process.env.DSH_VIDEO_PART_STATE_FILE, 'utf8'))
+    const sessions = prev && typeof prev === 'object' && prev.sessions && typeof prev.sessions === 'object'
+      ? prev.sessions
+      : {}
+    sessions[sessionId] = true
+    await writeFile(process.env.DSH_VIDEO_PART_STATE_FILE, JSON.stringify({ version: 1, sessions }, null, 2))
+  } catch {
+    await writeFile(
+      process.env.DSH_VIDEO_PART_STATE_FILE,
+      JSON.stringify({ version: 1, sessions: { [sessionId]: true } }, null, 2),
+    )
+  }
+}
+
+async function run(bodyObj, config, sessionId = 'smoke-session') {
   let captured = null
   const prevFetch = globalThis.fetch
   globalThis.fetch = async (input, init) => {
     captured = init?.body ?? null
     return new Response('ok', { status: 200 })
   }
-  const handle = apply({ effect: () => {}, on: () => {} }, { debug: false, ...config })
-  await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
-    method: 'POST',
-    body: JSON.stringify(bodyObj),
-  })
+  // Default is off per session; seed the smoke session ON so the rewrite
+  // groups (A–J) exercise the enabled path like a user who turned it on.
+  await seedSessionOn(sessionId)
+  const hooks = new Map()
+  const handle = apply(
+    {
+      effect: () => {},
+      on: (name, fn) => {
+        const list = hooks.get(name) ?? []
+        list.push(fn)
+        hooks.set(name, list)
+        return () => {}
+      },
+    },
+    { debug: false, ...config },
+  )
+  const produce = () => (async function* () {
+    await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify(bodyObj),
+    })
+    yield 'done'
+  })()
+  let stream = produce()
+  const listeners = hooks.get('llm/stream') ?? []
+  for (let index = listeners.length - 1; index >= 0; index -= 1) {
+    stream = listeners[index]({ sessionId }, () => stream)
+  }
+  for await (const _item of stream) { /* consume to drive the stream */ }
   handle.dispose()
   globalThis.fetch = prevFetch
   return captured ? JSON.parse(captured) : null
@@ -201,13 +241,10 @@ const textOf = (out) =>
     captured = typeof input === 'string' ? (init?.body ?? null) : await input.text()
     return new Response('ok', { status: 200 })
   }
-  const handle = apply({ effect: () => {}, on: () => {} }, { debug: false })
-  await globalThis.fetch(
-    new Request('http://127.0.0.1:3425/v1/chat/completions', {
-      method: 'POST',
-      body: JSON.stringify(bodyObj),
-    }),
-  )
+  await seedSessionOn('smoke-session')
+  const host = makeHostCtx()
+  const handle = apply(host.ctx, { debug: false })
+  await runSessionFetch(host, 'smoke-session', bodyObj, { requestForm: true })
   handle.dispose()
   globalThis.fetch = prevFetch
   const out = captured ? JSON.parse(captured) : null
@@ -351,11 +388,23 @@ async function runSessionFetch(host, sessionId, bodyObj, { requestForm = false }
       host.receiver?.typertRemote?.namespace === 'videoPartToggle',
   )
   const viewA0 = await host.receiver.view('sess-A', new AbortController().signal)
-  check('K fresh session defaults to enabled:true', viewA0.enabled === true && viewA0.globalEnabled === true)
+  check('K fresh session defaults to enabled:false', viewA0.enabled === false && viewA0.globalEnabled === true)
 
   let before = (await readHookLog()).length
   await runSessionFetch(host, 'sess-A', bodyObj)
   let slice = (await readHookLog()).slice(before)
+  check(
+    'K default-off session A passthrough with skip record',
+    bodies.at(-1) === originalText &&
+      slice.includes('skipped by session toggle: session=sess-A') &&
+      !slice.includes('rewritten:'),
+  )
+
+  const setOnA = await host.receiver.set('sess-A', true, new AbortController().signal)
+  check('K set(A,true) returns enabled:true', setOnA.enabled === true && setOnA.globalEnabled === true)
+  before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-A', bodyObj)
+  slice = (await readHookLog()).slice(before)
   check(
     'K enabled session A is rewritten',
     bodies.at(-1) !== originalText && bodies.at(-1).includes('"video_url"'),
@@ -386,11 +435,14 @@ async function runSessionFetch(host, sessionId, bodyObj, { requestForm = false }
       !slice.includes('rewritten:'),
   )
 
+  const viewB0 = await host.receiver.view('sess-B', new AbortController().signal)
+  check('K fresh session B also defaults to enabled:false', viewB0.enabled === false)
+  await host.receiver.set('sess-B', true, new AbortController().signal)
   before = (await readHookLog()).length
   await runSessionFetch(host, 'sess-B', bodyObj)
   slice = (await readHookLog()).slice(before)
   check(
-    'K session B unaffected while A is off',
+    'K session B rewritten independently while A is off',
     bodies.at(-1) !== originalText &&
       bodies.at(-1).includes('"video_url"') &&
       slice.includes('rewritten: media=') &&
@@ -427,13 +479,16 @@ async function runSessionFetch(host, sessionId, bodyObj, { requestForm = false }
       !slice.includes('rewritten:'),
   )
 
+  before = (await readHookLog()).length
   await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
     method: 'POST',
     body: originalText,
   })
+  slice = (await readHookLog()).slice(before)
   check(
-    'K non-session fetch keeps default-on rewrite',
-    bodies.at(-1) !== originalText && bodies.at(-1).includes('"video_url"'),
+    'K non-session fetch keeps default-off passthrough',
+    bodies.at(-1) === originalText &&
+      slice.includes('skipped by session toggle: session=non-session'),
   )
   handle2.dispose()
 
@@ -447,13 +502,13 @@ async function runSessionFetch(host, sessionId, bodyObj, { requestForm = false }
   check('K global enabled:false leaves fetch unwrapped', unwrappedName !== 'videoUrlFetch')
   check(
     'K global enabled:false view reports globalEnabled:false',
-    host3.registrations.length === 1 && viewC0.globalEnabled === false && viewC0.enabled === true,
+    host3.registrations.length === 1 && viewC0.globalEnabled === false && viewC0.enabled === false,
   )
   check(
     'K global enabled:false set is a no-op (button ineffective)',
     setC.globalEnabled === false &&
-      setC.enabled === true &&
-      viewC1.enabled === true &&
+      setC.enabled === false &&
+      viewC1.enabled === false &&
       persisted.sessions['sess-C'] === undefined,
   )
   await runSessionFetch(host3, 'sess-C', bodyObj)
