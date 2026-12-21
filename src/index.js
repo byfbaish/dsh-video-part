@@ -73,19 +73,21 @@ const VIDEO_MIME = {
 
 /**
  * The handle text dsh-llm emits for one stored file. Verified against the
- * installed host (dsh-llm/lib/index.js fileHandleText): the handle ends at
- * the quoted saved path; the explanatory suffix after it varies by host
- * version, so the regex stops at the closing quote.
+ * installed host (dsh-llm/lib/index.js fileHandleText): the handle is followed
+ * by an explanatory suffix ending in `]`; the optional suffix group consumes
+ * it (and the closing bracket) so the residue never reaches the model. The
+ * group also matches the older suffix-less shape.
  */
 const FILE_HANDLE =
-  /\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([0-9a-fA-F]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")/g
+  /\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([0-9a-fA-F]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")(?:\.[^\]\n]*)?\]?/g
 
-/** The composer's @mention grammar, with a left boundary. */
-const MENTION = /(?:^|\s)@(?:"([^"\n]+)"|([^\s@]+))/g
+/** The composer's @mention grammar. Lookbehind keeps the leading whitespace out of match[0]. */
+const MENTION = /(?<!\S)@(?:"([^"\n]+)"|([^\s@]+))/g
 
 /**
  * Punctuation prose puts after a bare mention that is not part of the path.
- * Trimmed iteratively until the remaining text has a known video extension.
+ * Bare mentions may also run straight into CJK/latin prose; trimBareMention()
+ * additionally truncates at the last video-extension boundary.
  */
 const MENTION_TRAILING = /[.,;:!?，。；：！？、）】》>)\]}"'”’]+$/
 
@@ -98,6 +100,14 @@ const MEDIA_HINT =
   'otherwise re-process an attached video to examine it.'
 
 const HINT_MARKER = 'Native media is attached directly'
+
+/** Marks parts we synthesized ourselves, so the mention pass skips them. */
+const SYNTHETIC = Symbol('video-url-synthetic')
+
+function markSynthetic(parts) {
+  for (const part of parts) part[SYNTHETIC] = true
+  return parts
+}
 
 function quotedValue(segment) {
   try {
@@ -152,7 +162,7 @@ function mentionPath(cwd, raw) {
   return path.resolve(cwd, value)
 }
 
-/** Canonical dedup key: realpath, case-folded on Windows. */
+/** Canonical path key: realpath, case-folded on Windows. */
 async function dedupKey(file) {
   let resolved = file
   try {
@@ -163,13 +173,30 @@ async function dedupKey(file) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
-/** Read a file once; returns the Buffer or undefined. */
-async function readOne(file) {
-  try {
-    return await readFile(file)
-  } catch {
-    return undefined
+/**
+ * A bare mention may run straight into prose (`@clip.mp4请分析`). Trailing
+ * punctuation is stripped first; otherwise truncate at the last
+ * video-extension boundary so CJK text after the path does not kill the match.
+ */
+function trimBareMention(raw) {
+  const punctTrimmed = raw.replace(MENTION_TRAILING, '')
+  if (isVideo(punctTrimmed)) return { value: punctTrimmed, consumed: raw.length - punctTrimmed.length }
+  let best
+  let bestEnd = -1
+  const lower = raw.toLowerCase()
+  for (const ext of Object.keys(VIDEO_MIME)) {
+    let idx = lower.lastIndexOf(ext)
+    while (idx !== -1) {
+      const end = idx + ext.length
+      if (end > bestEnd) {
+        bestEnd = end
+        best = raw.slice(0, end)
+      }
+      idx = lower.lastIndexOf(ext, idx - 1)
+    }
   }
+  if (best !== undefined && isVideo(best)) return { value: best, consumed: raw.length - best.length }
+  return { value: raw, consumed: 0 }
 }
 
 /**
@@ -195,22 +222,28 @@ async function resolveVideo(config, candidate, identity) {
       },
     }
   }
-  const bytes = await readOne(candidate)
-  if (bytes === undefined) return undefined
+  let bytes
+  try {
+    bytes = await readFile(candidate)
+  } catch {
+    return undefined
+  }
   if (bytes.length > config.maxInlineBytes) return undefined
-  if (identity?.expectedDigest !== undefined) {
-    const digest = createHash('sha256').update(bytes).digest('hex')
-    if (digest.slice(0, 8) !== identity.expectedDigest.toLowerCase()) return undefined
+  const digest8 = createHash('sha256').update(bytes).digest('hex').slice(0, 8)
+  if (identity?.expectedDigest !== undefined && digest8 !== identity.expectedDigest.toLowerCase()) {
+    return undefined
   }
   const displayName = identity?.displayName ?? path.basename(candidate)
   return {
-    parts: [
+    name: displayName,
+    digest8,
+    parts: markSynthetic([
       {
         type: 'text',
         text: `Video ${JSON.stringify(displayName)} (${String(bytes.length)} bytes) is attached natively below.`,
       },
       { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` } },
-    ],
+    ]),
     summary: { name: displayName, bytes: bytes.length, mime },
   }
 }
@@ -218,6 +251,7 @@ async function resolveVideo(config, candidate, identity) {
 /** Too-large refusal note replacing one reference. */
 function tooLargeNote(name, bytes, limit) {
   return {
+    [SYNTHETIC]: true,
     type: 'text',
     text: `[Video ${JSON.stringify(name)} is ${String(bytes)} bytes, above the ${String(limit)} bytes this plugin can send inline, so it was not attached. Ask the user to compress, trim, or split it before resending.]`,
   }
@@ -225,11 +259,16 @@ function tooLargeNote(name, bytes, limit) {
 
 /** Short marker left when a reference was already attached in this request. */
 function dedupNote(name) {
-  return { type: 'text', text: `[video: ${name} — already attached above]` }
+  return { [SYNTHETIC]: true, type: 'text', text: `[video: ${name} — already attached above]` }
+}
+
+/** Shared per-request state: path keys, content digests, statistics. */
+function freshState() {
+  return { paths: new Set(), digests: new Set(), media: [], refused: [], unmatched: 0, unresolved: 0 }
 }
 
 /** Replace every file handle in one text value with native parts. */
-async function rewriteHandles(config, text, info, seen) {
+async function rewriteHandles(config, text, info) {
   if (!text.includes('verbatim read-only copy saved at')) return undefined
   const matches = [...text.matchAll(FILE_HANDLE)]
   if (matches.length === 0) return undefined
@@ -246,7 +285,7 @@ async function rewriteHandles(config, text, info, seen) {
       expectedDigest: match[3],
     }
     const key = await dedupKey(file)
-    if (seen.has(key)) {
+    if (info.paths.has(key)) {
       if (match.index > cursor) parts.push({ type: 'text', text: text.slice(cursor, match.index) })
       parts.push(dedupNote(displayName))
       cursor = match.index + match[0].length
@@ -272,7 +311,16 @@ async function rewriteHandles(config, text, info, seen) {
       info.refused.push({ name, bytes })
       continue
     }
-    seen.add(key)
+    // Content-level dedup: the same bytes via a different path (e.g. the
+    // content-addressed attachment copy vs the user's @mention) attach once.
+    if (info.digests.has(resolved.digest8)) {
+      parts.push(dedupNote(resolved.name))
+      cursor = match.index + match[0].length
+      changed = true
+      continue
+    }
+    info.digests.add(resolved.digest8)
+    info.paths.add(key)
     parts.push(...resolved.parts)
     cursor = match.index + match[0].length
     changed = true
@@ -284,7 +332,7 @@ async function rewriteHandles(config, text, info, seen) {
 }
 
 /** Replace every @mention in one text value with native parts. */
-async function rewriteMentions(config, text, info, seen, cwd) {
+async function rewriteMentions(config, text, info, cwd, rootKey) {
   if (!text.includes('@')) return undefined
   const matches = [...text.matchAll(MENTION)]
   if (matches.length === 0) return undefined
@@ -294,33 +342,24 @@ async function rewriteMentions(config, text, info, seen, cwd) {
   for (const match of matches) {
     let raw = match[1] ?? match[2] ?? ''
     let end = match.index + match[0].length
-    // Trim prose punctuation iteratively until a known video extension remains.
-    while (raw !== '' && !isVideo(raw)) {
-      const trimmed = raw.replace(MENTION_TRAILING, '')
-      if (trimmed === raw) break
-      end -= raw.length - trimmed.length
-      raw = trimmed
+    if (match[1] === undefined) {
+      const trimmed = trimBareMention(raw)
+      end -= trimmed.consumed
+      raw = trimmed.value
     }
     const candidate = mentionPath(cwd, raw)
     if (candidate === undefined || !isVideo(candidate)) {
       info.unresolved += 1
       continue
     }
-    if (config.restrictToWorkdir && cwd) {
-      const root = path.resolve(cwd)
-      let real
-      try {
-        real = await realpath(candidate)
-      } catch {
-        real = undefined
-      }
-      if (real === undefined || !(real === root || real.startsWith(root + path.sep))) {
+    const key = await dedupKey(candidate)
+    if (config.restrictToWorkdir && rootKey !== undefined) {
+      if (!(key === rootKey || key.startsWith(rootKey + path.sep))) {
         info.unresolved += 1
         continue
       }
     }
-    const key = await dedupKey(candidate)
-    if (seen.has(key)) {
+    if (info.paths.has(key)) {
       if (match.index > cursor) parts.push({ type: 'text', text: text.slice(cursor, match.index) })
       parts.push(dedupNote(path.basename(candidate)))
       cursor = end
@@ -343,7 +382,14 @@ async function rewriteMentions(config, text, info, seen, cwd) {
       info.refused.push({ name, bytes })
       continue
     }
-    seen.add(key)
+    if (info.digests.has(resolved.digest8)) {
+      parts.push(dedupNote(resolved.name))
+      cursor = end
+      changed = true
+      continue
+    }
+    info.digests.add(resolved.digest8)
+    info.paths.add(key)
     parts.push(...resolved.parts)
     cursor = end
     changed = true
@@ -355,14 +401,19 @@ async function rewriteMentions(config, text, info, seen, cwd) {
 }
 
 /** Rewrite one text value: handles first, then (optionally) mentions. */
-async function rewriteText(config, text, info, seen, cwd, allowMentions) {
-  const afterHandles = await rewriteHandles(config, text, info, seen)
+async function rewriteText(config, text, info, cwd, rootKey, allowMentions) {
+  const afterHandles = await rewriteHandles(config, text, info)
   const source = afterHandles ?? [{ type: 'text', text }]
   const next = []
   let changed = afterHandles !== undefined
   for (const part of source) {
-    if (allowMentions && part?.type === 'text' && typeof part.text === 'string') {
-      const mentionParts = await rewriteMentions(config, part.text, info, seen, cwd)
+    if (
+      allowMentions &&
+      !part[SYNTHETIC] &&
+      part?.type === 'text' &&
+      typeof part.text === 'string'
+    ) {
+      const mentionParts = await rewriteMentions(config, part.text, info, cwd, rootKey)
       if (mentionParts !== undefined) {
         next.push(...mentionParts)
         changed = true
@@ -374,28 +425,39 @@ async function rewriteText(config, text, info, seen, cwd, allowMentions) {
   return changed ? next : undefined
 }
 
+function systemHasHint(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content.includes(HINT_MARKER)
+  if (Array.isArray(content)) {
+    return content.some((p) => p?.type === 'text' && typeof p.text === 'string' && p.text.includes(HINT_MARKER))
+  }
+  return false
+}
+
 /** Attach the media hint to the first system message, or insert one. */
 function injectHint(body) {
-  const firstSystem = body.messages.find(
-    (m) => m?.role === 'system' && (typeof m.content === 'string' || Array.isArray(m.content)),
-  )
   if (typeof body.system === 'string') {
     if (!body.system.includes(HINT_MARKER)) body.system = `${body.system}${MEDIA_HINT}`
     return
   }
-  if (firstSystem === undefined) {
-    body.messages.unshift({ role: 'system', content: MEDIA_HINT.trim() })
-    return
-  }
-  if (typeof firstSystem.content === 'string') {
-    if (!firstSystem.content.includes(HINT_MARKER)) {
-      firstSystem.content = `${firstSystem.content}${MEDIA_HINT}`
+  if (Array.isArray(body.system)) {
+    if (!body.system.some((p) => p?.type === 'text' && p.text?.includes?.(HINT_MARKER))) {
+      body.system.push({ type: 'text', text: MEDIA_HINT.trim() })
     }
     return
   }
-  // Array content: skip if the hint is already there, else append a text part.
-  const has = firstSystem.content.some((p) => p?.type === 'text' && p.text?.includes?.(HINT_MARKER))
-  if (!has) firstSystem.content.push({ type: 'text', text: MEDIA_HINT.trim() })
+  const systems = body.messages.filter((m) => m?.role === 'system')
+  if (systems.some(systemHasHint)) return
+  if (systems.length === 0) {
+    body.messages.unshift({ role: 'system', content: MEDIA_HINT.trim() })
+    return
+  }
+  const first = systems[0]
+  if (typeof first.content === 'string') {
+    first.content = `${first.content}${MEDIA_HINT}`
+    return
+  }
+  first.content.push({ type: 'text', text: MEDIA_HINT.trim() })
 }
 
 /** Rewrite the whole request body in place; returns whether anything changed. */
@@ -404,8 +466,8 @@ async function rewriteBody(body, config, log) {
   if (!modelMatches(config.onlyModels, body.model)) return false
 
   const cwd = findCwd(body.messages) || config.workdir || process.cwd()
-  const info = { media: [], refused: [], unmatched: 0, unresolved: 0 }
-  const seen = new Set()
+  const rootKey = config.restrictToWorkdir ? await dedupKey(cwd) : undefined
+  const info = freshState()
   let changed = false
 
   for (const message of body.messages) {
@@ -414,7 +476,7 @@ async function rewriteBody(body, config, log) {
     if (!isUser && message.role !== 'tool') continue
     const { content } = message
     if (typeof content === 'string') {
-      const parts = await rewriteText(config, content, info, seen, isUser ? cwd : undefined, isUser)
+      const parts = await rewriteText(config, content, info, isUser ? cwd : undefined, rootKey, isUser)
       if (parts !== undefined) {
         message.content = parts
         changed = true
@@ -426,7 +488,7 @@ async function rewriteBody(body, config, log) {
     let local = false
     for (const part of content) {
       if (part?.type === 'text' && typeof part.text === 'string') {
-        const parts = await rewriteText(config, part.text, info, seen, isUser ? cwd : undefined, isUser)
+        const parts = await rewriteText(config, part.text, info, isUser ? cwd : undefined, rootKey, isUser)
         if (parts !== undefined) {
           next.push(...parts)
           local = true
@@ -530,6 +592,9 @@ export function apply(ctx, config = {}) {
     merged.maxInlineBytes = DEFAULTS.maxInlineBytes
   }
   if (!Array.isArray(merged.onlyModels)) merged.onlyModels = []
+  if (typeof merged.workdir !== 'string') merged.workdir = DEFAULTS.workdir
+  merged.restrictToWorkdir = raw.restrictToWorkdir === true
+  merged.debug = raw.debug === true
 
   const logger =
     typeof ctx?.logger === 'function'
@@ -537,7 +602,12 @@ export function apply(ctx, config = {}) {
       : { info: (msg) => console.log(`[video-url] ${msg}`) }
   const log = merged.debug ? (msg) => logger.info(msg) : () => {}
 
-  const delegate = captureFetchDelegate()
+  // Capture the pre-install fetch once; the fallback must never be the
+  // wrapper itself (self-recursion when fetch is missing or non-configurable).
+  const originalFetch = globalThis.fetch
+  let delegate = captureFetchDelegate()
+  if (typeof delegate !== 'function') delegate = originalFetch
+
   const wrapped = async function videoUrlFetch(input, init) {
     const body = init?.body
     if (typeof body === 'string' && body.includes('messages')) {
@@ -549,12 +619,20 @@ export function apply(ctx, config = {}) {
         log(`rewrite failed, forwarding original: ${error?.message ?? error}`)
       }
     }
-    const target = typeof delegate === 'function' ? delegate : globalThis.fetch
+    const target = typeof delegate === 'function' ? delegate : originalFetch
+    if (typeof target !== 'function') {
+      throw new TypeError('video-url: no underlying fetch available')
+    }
     return target.call(globalThis, input, init)
   }
   Object.defineProperty(wrapped, 'name', { value: 'videoUrlFetch' })
 
-  const dispose = installFetchWrapper(wrapped)
+  let dispose = () => {}
+  try {
+    dispose = installFetchWrapper(wrapped)
+  } catch (error) {
+    log(`install failed, plugin inactive: ${error?.message ?? error}`)
+  }
   log(`installed on outgoing fetch (maxInlineBytes=${String(merged.maxInlineBytes)})`)
 
   if (ctx && typeof ctx.effect === 'function') {

@@ -1,12 +1,19 @@
 // Smoke test for dsh-video-url. Covers:
-//   A. the REAL dsh-llm handle text (with its explanatory suffix),
+//   A. the REAL dsh-llm handle text (with its explanatory suffix): rewritten,
+//      suffix fully consumed (no residue),
 //   B. @mention with trailing prose punctuation,
-//   C. dedup: handle + mention of the same file -> one video_url part,
+//   C. dedup: handle + mention of the SAME file -> one video_url part,
+//   G. content dedup: handle path and mention path differ but bytes identical
+//      -> still one video_url part (digest-keyed),
 //   D. hint merged into the existing system message (no extra system row),
-//   E. too-large refusal: note instead of attach, and NO media hint.
+//   E. too-large refusal: note instead of attach, and NO media hint,
+//   H. whitespace before a bare mention is preserved (lookbehind boundary),
+//   F. zero side effects on a video-free request (body byte-identical).
 // Run: node scripts/smoke-test.mjs <video-file>
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { copyFile, readFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { apply } from '../src/index.js'
 
 const video = process.argv[2]
@@ -53,8 +60,14 @@ const baseMessages = () => [
   { role: 'system', content: 'Current working directory: "C:\\\\"' },
 ]
 
-// A + B + C + D in one request: real handle, mention with trailing ")",
-// same file both ways (dedup), existing system message (hint merged).
+const textOf = (out) =>
+  (out?.messages.find((m) => m.role === 'user')?.content ?? [])
+    .filter((p) => p.type === 'text')
+    .map((p) => p.text)
+    .join('\n')
+
+// A + B + C + D in one request: real handle (with suffix), mention with
+// trailing prose, same file both ways (dedup), existing system message.
 {
   const out = await run(
     {
@@ -71,15 +84,49 @@ const baseMessages = () => [
   const videoParts = parts.filter((p) => p.type === 'video_url')
   check('A real handle rewritten (1 video_url after dedup)', videoParts.length === 1)
   check('A video_url is a data URL', videoParts[0]?.video_url?.url?.startsWith('data:video/'))
-  const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+  const text = textOf(out)
+  check('A handle suffix fully consumed (no "Read that path")', !text.includes('Read that path'))
+  check('A handle suffix fully consumed (no "subagents sharing")', !text.includes('subagents sharing'))
+  check('A no stray closing bracket from handle', !text.includes('read it.]'))
   check('B trailing ")" mention rewritten (no leftover path)', !text.includes(video))
   check('C dedup note present', text.includes('already attached above'))
   const systemRows = out.messages.filter((m) => m.role === 'system')
   check('D hint merged into existing system message', systemRows.length === 1)
   check(
     'D hint content present',
-    systemRows[0]?.content?.includes?.('Native media is attached directly') ?? false,
+    typeof systemRows[0]?.content === 'string' &&
+      systemRows[0].content.includes('Native media is attached directly'),
   )
+}
+
+// G: same bytes via two DIFFERENT paths (handle copy vs original @mention).
+{
+  const other = path.join(os.tmpdir(), `video-url-dedup-${Date.now()}.mp4`)
+  await copyFile(video, other)
+  const otherSha8 = createHash('sha256')
+    .update(await readFile(other))
+    .digest('hex')
+    .slice(0, 8)
+  const otherHandle =
+    `[File ${quoted('copy.mp4')} (${String(bytes.length)} bytes, sha256:${otherSha8}): ` +
+    `verbatim read-only copy saved at ${quoted(other)}. Read that path with your file tools when needed.]`
+  const out = await run(
+    {
+      model: 'test-model',
+      messages: [
+        ...baseMessages(),
+        { role: 'user', content: `two refs: ${otherHandle} and @${video}` },
+      ],
+    },
+    {},
+  )
+  const videoParts = (out?.messages.find((m) => m.role === 'user')?.content ?? []).filter(
+    (p) => p.type === 'video_url',
+  )
+  check('G same bytes via different paths -> 1 video_url', videoParts.length === 1)
+  check('G dedup note present', textOf(out).includes('already attached above'))
+  const { rm } = await import('node:fs/promises')
+  await rm(other, { force: true })
 }
 
 // E: file over the limit -> refusal note, no video part, no media hint.
@@ -87,23 +134,41 @@ const baseMessages = () => [
   const out = await run(
     {
       model: 'test-model',
-      messages: [
-        ...baseMessages(),
-        { role: 'user', content: `describe: ${realHandle}` },
-      ],
+      messages: [...baseMessages(), { role: 'user', content: `describe: ${realHandle}` }],
     },
     { maxInlineBytes: 1024 },
   )
-  const user = out?.messages.find((m) => m.role === 'user')
-  const parts = user?.content ?? []
-  const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
+  const text = textOf(out)
   check('E too-large refused with note', text.includes('above the') && text.includes('not attached'))
-  check('E no video_url part', !parts.some((p) => p.type === 'video_url'))
+  check(
+    'E no video_url part',
+    !(out?.messages.find((m) => m.role === 'user')?.content ?? []).some((p) => p.type === 'video_url'),
+  )
   const systemText = out.messages
     .filter((m) => m.role === 'system')
     .map((m) => (typeof m.content === 'string' ? m.content : ''))
     .join('\n')
   check('E no media hint when nothing attached', !systemText.includes('Native media is attached directly'))
+}
+
+// H: leading whitespace before a bare mention is preserved.
+{
+  const out = await run(
+    {
+      model: 'test-model',
+      messages: [
+        ...baseMessages(),
+        { role: 'user', content: `see @${video} please` },
+      ],
+    },
+    {},
+  )
+  const text = textOf(out)
+  check('H whitespace preserved ("see " not glued)', text.includes('see ') && !text.includes('seeVideo'))
+  check(
+    'H video attached',
+    (out?.messages.find((m) => m.role === 'user')?.content ?? []).some((p) => p.type === 'video_url'),
+  )
 }
 
 // F: zero side effects on a video-free request (body must be byte-identical).
