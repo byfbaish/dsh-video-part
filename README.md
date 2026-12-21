@@ -1,6 +1,10 @@
 # dsh-video-part
 
+**English** | [简体中文](./README.zh-CN.md)
+
 Native `video_url` input for [DeepSeek Harness](https://dsh.so) — video attachments and `@path` mentions become real `video_url` content parts on the wire. No proxy, no provider settings changes.
+
+> **Scope: this plugin does NOT provide video understanding capability.** The model/endpoint itself must be able to read video. What this plugin solves is that DSH's outgoing request does not carry a `video_url` part (a video attachment or `@path` mention reaches the model only as a path/handle, so it plans to run ffmpeg instead of watching). It does not decode, transcribe, or interpret video for you — on a model without video capability, leave the per-session toggle off.
 
 ## The problem
 
@@ -70,23 +74,9 @@ To verify the per-session toggle, turn the **Video** switch off, send another me
 - Absolute-path `@` mentions are read as given (they can point anywhere on disk). Set `restrictToWorkdir: true` to refuse mentions outside the working-directory subtree.
 - Models/endpoints without video capability: when the per-session toggle is on, an endpoint that cannot read `video_url` parts may reject the request (`400 unsupported content[].type`) or drop the video segment while the original path is gone from the text. The per-session toggle defaults to off, so such models are untouched unless the user opts in; `onlyModels` is an additional guard.
 
-## 中文说明
+## Difference from dsh-video-input
 
-一句话：把 DSH 消息里的视频附件与 `@路径` 提及，改写成出线请求里真正的 `video_url` content part，让模型**原生直读视频**——不用代理、不改 provider 配置、不抽帧、不需要 ffmpeg。
-
-**原理**：包装宿主出线 `fetch`（字符串 body 与 `Request` 对象两种形态都拦截），扫描请求体里的两类视频引用——dsh-llm 为上传附件生成的文件句柄文本、编辑器的 `@路径` / `@"路径"` 提及——读原始字节内联为 `data:<mime>;base64,…` 的 `video_url` part；同一路径或同一内容（sha256 摘要）只附一次，重复引用留一条短注记；并向模型注入一条 system 提示「直接看视频，别跑 ffmpeg」。provider 配置一字不改，所以 Magpie 这类会复写配置的网关也能用。
-
-**安装**：见上；装完重启 DSH。
-
-**配置**：全部可选——`enabled`（总开关，默认开；`false` 时出线 fetch 完全不碰）、`maxInlineBytes`（内联上限，默认 128 MiB）、`onlyModels`（只对指定模型生效，默认全部）、`workdir` / `restrictToWorkdir`（相对提及的解析基准与是否限制在工作目录内）、`debug`（记录每次改写决策）。
-
-**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-part.log`（0.2.1 起改名，旧名 `video-url.log`；可用 `DSH_VIDEO_PART_LOG_FILE` 覆盖路径）启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
-
-**每会话开关（0.3.0）**：聊天输入区模型选择器旁有一个「视频」开关（槽位 `conversation.input.right`，需宿主 web/桌面 UI），按会话控制本插件改不改写，默认关（与识图开关同口径，按会话开启）、按会话持久化到 `~/.dsh/video-part-toggles.json`（可用 `DSH_VIDEO_PART_STATE_FILE` 覆盖路径），重启后保持。关掉后该会话后续请求原样透传，hook log 记 `session toggle updated: … enabled=false` 与 `skipped by session toggle: session=…`，不出现 `rewritten:`；开回即恢复改写，其他会话不受影响。全局 `enabled: false` 是总开关，优先级高于按钮：按钮显示禁用并提示已全局关闭，请求一律不碰；`onlyModels` 语义不变。**边界**：若该会话所用模型/端点没有视频解析能力，开着开关时端点可能拒收（`400 unsupported content[].type`）或丢弃 `video_url` 段，而原文路径已被替换——默认关正是为此，这类模型不点开关就不受影响。**会话映射**：宿主每个聊天补全都经 `llm/stream` waterfall 并携带 `options.sessionId`；宿主侧用 `AsyncLocalStorage` 把该步（含异步迭代的每一步——pi-ai 是在消费返回流时才发 HTTP 请求）包进会话作用域，全局 fetch 包装器再从当前作用域取出会话 id；没有会话上下文的调用同样按默认关处理。
-
-**边界**：仅支持 OpenAI Chat Completions 线格式；Messages API 里嵌套的 `tool_result` 不递归改写；宿主若把出线改到别处，包装器静默失效（不报错）。
-
-**与 dsh-video-input 的区别**：那个插件是**旁路代读**——模型调工具，视频发给另配的视频端点，拿回文字答案；本插件是**主路原生解码**——视频随消息进入主对话请求，由主模型直接读。两者互补，不冲突。
+`dsh-video-input` is a **side-channel reader** — the model calls a tool, the video goes to a separately configured video endpoint, and the text answer comes back. This plugin is **native decoding on the main path** — the video rides along with the message in the main request and is read by the main model itself. They are complementary, not competing.
 
 ## Attribution
 
