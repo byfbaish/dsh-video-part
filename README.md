@@ -68,6 +68,7 @@ To verify the per-session toggle, turn the **Video** switch off, send another me
 - Only the OpenAI Chat Completions wire shape is supported. Tool results nested inside a Messages-API `tool_result.content` array are not rewritten (a video handle inside a tool result would be missed). The current desktop-profile main path (pi-ai openai-completions) is covered.
 - String bodies and `Request` objects are intercepted (the Request path clones, rewrites, and rebuilds the Request; a non-cloneable or unreadable body passes through untouched).
 - Absolute-path `@` mentions are read as given (they can point anywhere on disk). Set `restrictToWorkdir: true` to refuse mentions outside the working-directory subtree.
+- Models/endpoints without video capability: when the per-session toggle is on, an endpoint that cannot read `video_url` parts may reject the request (`400 unsupported content[].type`) or drop the video segment while the original path is gone from the text. The per-session toggle defaults to off, so such models are untouched unless the user opts in; `onlyModels` is an additional guard.
 
 ## 中文说明
 
@@ -81,7 +82,7 @@ To verify the per-session toggle, turn the **Video** switch off, send another me
 
 **验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-part.log`（0.2.1 起改名，旧名 `video-url.log`；可用 `DSH_VIDEO_PART_LOG_FILE` 覆盖路径）启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
 
-**每会话开关（0.3.0）**：聊天输入区模型选择器旁有一个「视频」开关（槽位 `conversation.input.right`，需宿主 web/桌面 UI），按会话控制本插件改不改写，默认关（与识图开关同口径，按会话开启）、按会话持久化到 `~/.dsh/video-part-toggles.json`（可用 `DSH_VIDEO_PART_STATE_FILE` 覆盖路径），重启后保持。关掉后该会话后续请求原样透传，hook log 记 `session toggle updated: … enabled=false` 与 `skipped by session toggle: session=…`，不出现 `rewritten:`；开回即恢复改写，其他会话不受影响。全局 `enabled: false` 是总开关，优先级高于按钮：按钮显示禁用并提示已全局关闭，请求一律不碰；`onlyModels` 语义不变。**会话映射**：宿主每个聊天补全都经 `llm/stream` waterfall 并携带 `options.sessionId`；宿主侧用 `AsyncLocalStorage` 把该步（含异步迭代的每一步——pi-ai 是在消费返回流时才发 HTTP 请求）包进会话作用域，全局 fetch 包装器再从当前作用域取出会话 id；没有会话上下文的调用同样按默认关处理。
+**每会话开关（0.3.0）**：聊天输入区模型选择器旁有一个「视频」开关（槽位 `conversation.input.right`，需宿主 web/桌面 UI），按会话控制本插件改不改写，默认关（与识图开关同口径，按会话开启）、按会话持久化到 `~/.dsh/video-part-toggles.json`（可用 `DSH_VIDEO_PART_STATE_FILE` 覆盖路径），重启后保持。关掉后该会话后续请求原样透传，hook log 记 `session toggle updated: … enabled=false` 与 `skipped by session toggle: session=…`，不出现 `rewritten:`；开回即恢复改写，其他会话不受影响。全局 `enabled: false` 是总开关，优先级高于按钮：按钮显示禁用并提示已全局关闭，请求一律不碰；`onlyModels` 语义不变。**边界**：若该会话所用模型/端点没有视频解析能力，开着开关时端点可能拒收（`400 unsupported content[].type`）或丢弃 `video_url` 段，而原文路径已被替换——默认关正是为此，这类模型不点开关就不受影响。**会话映射**：宿主每个聊天补全都经 `llm/stream` waterfall 并携带 `options.sessionId`；宿主侧用 `AsyncLocalStorage` 把该步（含异步迭代的每一步——pi-ai 是在消费返回流时才发 HTTP 请求）包进会话作用域，全局 fetch 包装器再从当前作用域取出会话 id；没有会话上下文的调用同样按默认关处理。
 
 **边界**：仅支持 OpenAI Chat Completions 线格式；Messages API 里嵌套的 `tool_result` 不递归改写；宿主若把出线改到别处，包装器静默失效（不报错）。
 
