@@ -25,7 +25,7 @@ Provider configuration is never modified, so any gateway that passes `video_url`
 ## Install
 
 ```
-dsh plugin add github:<you>/dsh-video-part
+dsh plugin add github:byfbaish/dsh-video-part
 ```
 
 or copy this folder into your profile's `node_modules` and let the bundle's `cordis.patch.yml` register the module row.
