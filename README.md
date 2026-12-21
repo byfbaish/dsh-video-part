@@ -43,9 +43,22 @@ All optional (defaults shown):
 | `restrictToWorkdir` | `false` | When true, mentions outside the workdir subtree are refused. |
 | `debug` | `false` | Log every rewrite decision. |
 
+## Per-session toggle (UI)
+
+Since 0.3.0, a compact **Video** switch sits next to the model selector in the chat composer (`conversation.input.right`) and controls rewriting **per session**; other sessions are independent. It requires the host web/desktop UI (declared via `dsh.client.platform: "web"`).
+
+- **Default: on** for every session (same behavior as before). An unknown session also defaults to on.
+- Click to turn the current session off: later requests from that session are forwarded untouched. The hook log records `skipped by session toggle: session=<id>` and no `rewritten:` line. Click again to resume rewriting.
+- State persists per session in `~/.dsh/video-part-toggles.json` (override with `DSH_VIDEO_PART_STATE_FILE`) and survives host restarts.
+- The global `enabled: false` config wins over the button: the button renders disabled with a "globally disabled" tooltip, and requests are left untouched regardless of per-session state.
+- `onlyModels` semantics are unchanged (applied after the per-session check).
+- **How the request is mapped to a session:** DSH routes every chat completion through the `llm/stream` waterfall with `options.sessionId`. The host plugin enters that session scope with `AsyncLocalStorage` and keeps it across every async-iterator step (pi-ai issues the HTTP request lazily while the returned stream is consumed). The global fetch wrapper reads the current session id from that scope. Calls without a session context behave as enabled.
+
 ## Verification
 
-Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at `~/.dsh/logs/video-part.log` (independent of `debug`): it must show `apply:` / `installed on outgoing fetch` at startup and a `rewritten: media=[…]` line for the request. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
+Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at `~/.dsh/logs/video-part.log` (independent of `debug`; override with `DSH_VIDEO_PART_LOG_FILE`): it must show `apply:` / `installed on outgoing fetch` at startup and a `rewritten: media=[…]` line for the request. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
+
+To verify the per-session toggle, turn the **Video** switch off, send another message with a video from the same session, and confirm the hook log has `session toggle updated: ... enabled=false` followed by `skipped by session toggle: session=…` (no `rewritten:` line) while a request from another session still shows `rewritten: media=[…]`.
 
 ## Limitations / risks (honest list)
 
@@ -66,7 +79,9 @@ Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at
 
 **配置**：全部可选——`enabled`（总开关，默认开；`false` 时出线 fetch 完全不碰）、`maxInlineBytes`（内联上限，默认 128 MiB）、`onlyModels`（只对指定模型生效，默认全部）、`workdir` / `restrictToWorkdir`（相对提及的解析基准与是否限制在工作目录内）、`debug`（记录每次改写决策）。
 
-**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-part.log`（0.2.1 起改名，旧名 `video-url.log`）启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
+**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-part.log`（0.2.1 起改名，旧名 `video-url.log`；可用 `DSH_VIDEO_PART_LOG_FILE` 覆盖路径）启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
+
+**每会话开关（0.3.0）**：聊天输入区模型选择器旁有一个「视频」开关（槽位 `conversation.input.right`，需宿主 web/桌面 UI），按会话控制本插件改不改写，默认开、按会话持久化到 `~/.dsh/video-part-toggles.json`（可用 `DSH_VIDEO_PART_STATE_FILE` 覆盖路径），重启后保持。关掉后该会话后续请求原样透传，hook log 记 `session toggle updated: … enabled=false` 与 `skipped by session toggle: session=…`，不出现 `rewritten:`；开回即恢复改写，其他会话不受影响。全局 `enabled: false` 是总开关，优先级高于按钮：按钮显示禁用并提示已全局关闭，请求一律不碰；`onlyModels` 语义不变。**会话映射**：宿主每个聊天补全都经 `llm/stream` waterfall 并携带 `options.sessionId`；宿主侧用 `AsyncLocalStorage` 把该步（含异步迭代的每一步——pi-ai 是在消费返回流时才发 HTTP 请求）包进会话作用域，全局 fetch 包装器再从当前作用域取出会话 id；没有会话上下文的调用按默认开处理。
 
 **边界**：仅支持 OpenAI Chat Completions 线格式；Messages API 里嵌套的 `tool_result` 不递归改写；宿主若把出线改到别处，包装器静默失效（不报错）。
 
