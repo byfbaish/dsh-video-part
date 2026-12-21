@@ -44,7 +44,7 @@ All optional (defaults shown):
 
 ## Verification
 
-Send a message with `@some/video.mp4`. With `debug: true`, the host log must show `injected video_url: …`. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
+Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at `~/.dsh/logs/video-url.log` (independent of `debug`): it must show `apply:` / `installed on outgoing fetch` at startup and a `rewritten: media=[…]` line for the request. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
 
 ## Limitations / risks (honest list)
 
@@ -52,7 +52,7 @@ Send a message with `@some/video.mp4`. With `debug: true`, the host log must sho
 - Base64 inlining grows the request body by ~33%; endpoints with small body limits may reject large videos. Tune `maxInlineBytes`.
 - Every request body containing `"messages"` is JSON-parsed once; the cost is one parse per egress call.
 - Only the OpenAI Chat Completions wire shape is supported. Tool results nested inside a Messages-API `tool_result.content` array are not rewritten (a video handle inside a tool result would be missed). The current desktop-profile main path (pi-ai openai-completions) is covered.
-- Only string request bodies are intercepted (`fetch(new Request(...))`, Buffer, or Uint8Array bodies pass through untouched).
+- String bodies and `Request` objects are intercepted (the Request path clones, rewrites, and rebuilds the Request; a non-cloneable or unreadable body passes through untouched).
 - Absolute-path `@` mentions are read as given (they can point anywhere on disk). Set `restrictToWorkdir: true` to refuse mentions outside the working-directory subtree.
 
 ## Attribution

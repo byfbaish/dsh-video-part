@@ -637,7 +637,44 @@ export function apply(ctx, config = {}) {
   let delegate = captureFetchDelegate()
   if (typeof delegate !== 'function') delegate = originalFetch
 
+  const forward = (to, from) => {
+    const target = typeof delegate === 'function' ? delegate : originalFetch
+    if (typeof target !== 'function') {
+      throw new TypeError('video-url: no underlying fetch available')
+    }
+    return target.call(globalThis, to, from)
+  }
+
   const wrapped = async function videoUrlFetch(input, init) {
+    // Request-object form: the host's pi-ai wire path calls fetch(request)
+    // with init undefined (hook-log evidence 2026-12-21: chat/completions
+    // arrives with bodyType=undefined). Clone, rewrite the body, rebuild.
+    if (
+      input && typeof input === 'object' && !(input instanceof URL) &&
+      typeof input.clone === 'function' && typeof input.text === 'function'
+    ) {
+      try {
+        fileLog(`fetch seen: url=${String(input.url ?? '').slice(0, 120)} form=request`)
+        const cloned = input.clone()
+        const text = await cloned.text()
+        if (text.includes('messages')) {
+          const parsed = JSON.parse(text)
+          const changed = await rewriteBody(parsed, merged, log)
+          if (changed) {
+            input = new Request(cloned.url, {
+              method: input.method,
+              headers: input.headers,
+              body: JSON.stringify(parsed),
+              ...(input.signal ? { signal: input.signal } : {}),
+            })
+          }
+        }
+      } catch (error) {
+        log(`request-form rewrite failed, forwarding original: ${error?.message ?? error}`)
+      }
+      return forward(input, init)
+    }
+
     const body = init?.body
     try {
       let url = ''
@@ -654,11 +691,7 @@ export function apply(ctx, config = {}) {
         log(`rewrite failed, forwarding original: ${error?.message ?? error}`)
       }
     }
-    const target = typeof delegate === 'function' ? delegate : originalFetch
-    if (typeof target !== 'function') {
-      throw new TypeError('video-url: no underlying fetch available')
-    }
-    return target.call(globalThis, input, init)
+    return forward(input, init)
   }
   Object.defineProperty(wrapped, 'name', { value: 'videoUrlFetch' })
 

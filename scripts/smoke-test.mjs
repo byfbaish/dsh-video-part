@@ -181,5 +181,37 @@ const textOf = (out) =>
   check('F video-free request untouched', JSON.stringify(out) === JSON.stringify(bodyObj))
 }
 
+// I: Request-object form (the host's pi-ai wire path calls fetch(request)).
+{
+  const bodyObj = {
+    model: 'test-model',
+    messages: [
+      ...baseMessages(),
+      { role: 'user', content: `describe this: ${realHandle}` },
+    ],
+  }
+  let captured = null
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    captured = typeof input === 'string' ? (init?.body ?? null) : await input.text()
+    return new Response('ok', { status: 200 })
+  }
+  const handle = apply({ effect: () => {}, on: () => {} }, { debug: false })
+  await globalThis.fetch(
+    new Request('http://127.0.0.1:3425/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify(bodyObj),
+    }),
+  )
+  handle.dispose()
+  globalThis.fetch = prevFetch
+  const out = captured ? JSON.parse(captured) : null
+  check(
+    'I request-form video attached',
+    (out?.messages.find((m) => m.role === 'user')?.content ?? []).some((p) => p.type === 'video_url'),
+  )
+  check('I request-form handle suffix consumed', !textOf(out).includes('Read that path'))
+}
+
 console.log(failures === 0 ? 'SMOKE TEST PASS' : `SMOKE TEST FAIL (${String(failures)})`)
 process.exit(failures === 0 ? 0 : 1)
