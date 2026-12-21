@@ -213,5 +213,30 @@ const textOf = (out) =>
   check('I request-form handle suffix consumed', !textOf(out).includes('Read that path'))
 }
 
+// J: enabled:false — no wrapper installed, request passes through untouched.
+{
+  let captured = null
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    captured = init?.body ?? null
+    return new Response('ok', { status: 200 })
+  }
+  const handle = apply({ effect: () => {}, on: () => {} }, { debug: false, enabled: false })
+  const installedName = globalThis.fetch.name
+  await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'test-model',
+      messages: [...baseMessages(), { role: 'user', content: `see @${video}` }],
+    }),
+  })
+  handle.dispose()
+  globalThis.fetch = prevFetch
+  const out = captured ? JSON.parse(captured) : null
+  const userContent = out?.messages?.find((m) => m.role === 'user')?.content
+  check('J enabled:false — fetch left unwrapped', installedName !== 'videoUrlFetch')
+  check('J enabled:false — body passes through untouched', typeof userContent === 'string' && userContent.includes(video))
+}
+
 console.log(failures === 0 ? 'SMOKE TEST PASS' : `SMOKE TEST FAIL (${String(failures)})`)
 process.exit(failures === 0 ? 0 : 1)

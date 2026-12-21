@@ -1,4 +1,4 @@
-// dsh-video-url: native video_url input for DeepSeek Harness.
+// dsh-video-part: native video_url input for DeepSeek Harness.
 //
 // Problem this solves:
 //   1. DSH's prompt content model only has text / image / file parts, so a
@@ -34,8 +34,8 @@ import path from 'node:path'
  */
 function makeFileLogger() {
   const candidates = [
-    path.join(os.homedir(), '.dsh', 'logs', 'video-url.log'),
-    path.join(os.tmpdir(), 'dsh-video-url.log'),
+    path.join(os.homedir(), '.dsh', 'logs', 'video-part.log'),
+    path.join(os.tmpdir(), 'dsh-video-part.log'),
   ]
   for (const file of candidates) {
     try {
@@ -49,7 +49,7 @@ function makeFileLogger() {
   return () => {}
 }
 
-export const name = 'video-url'
+export const name = 'video-part'
 export const inject = ['llm']
 
 /**
@@ -60,12 +60,16 @@ export const inject = ['llm']
 export const Config = {
   '~standard': {
     version: 1,
-    vendor: 'dsh-video-url',
+    vendor: 'dsh-video-part',
     validate: (value) => ({ value: value !== null && typeof value === 'object' ? value : {} }),
   },
 }
 
 const DEFAULTS = {
+  // Master switch. `false` leaves the outgoing fetch completely untouched —
+  // no wrapper installed, no rewrite, no hint. Only an explicit false turns
+  // it off; anything else keeps it on.
+  enabled: true,
   // Upper bound for one inlined video, in bytes. Default 128 MiB.
   maxInlineBytes: 134217728,
   // If non-empty, only rewrite requests whose `model` matches one of these.
@@ -619,17 +623,23 @@ export function apply(ctx, config = {}) {
   if (typeof merged.workdir !== 'string') merged.workdir = DEFAULTS.workdir
   merged.restrictToWorkdir = raw.restrictToWorkdir === true
   merged.debug = raw.debug === true
+  merged.enabled = raw.enabled !== false
 
   const logger =
     typeof ctx?.logger === 'function'
-      ? ctx.logger('video-url')
-      : { info: (msg) => console.log(`[video-url] ${msg}`) }
+      ? ctx.logger('video-part')
+      : { info: (msg) => console.log(`[video-part] ${msg}`) }
   const fileLog = makeFileLogger()
   const log = (msg) => {
     fileLog(msg)
     if (merged.debug) logger.info(msg)
   }
-  log(`apply: pid=${process.pid} debug=${String(merged.debug)} maxInlineBytes=${String(merged.maxInlineBytes)} onlyModels=${JSON.stringify(merged.onlyModels)}`)
+  log(`apply: pid=${process.pid} enabled=${String(merged.enabled)} debug=${String(merged.debug)} maxInlineBytes=${String(merged.maxInlineBytes)} onlyModels=${JSON.stringify(merged.onlyModels)}`)
+
+  if (!merged.enabled) {
+    log('disabled by config, outgoing fetch untouched')
+    return { dispose: () => {} }
+  }
 
   // Capture the pre-install fetch once; the fallback must never be the
   // wrapper itself (self-recursion when fetch is missing or non-configurable).
@@ -640,7 +650,7 @@ export function apply(ctx, config = {}) {
   const forward = (to, from) => {
     const target = typeof delegate === 'function' ? delegate : originalFetch
     if (typeof target !== 'function') {
-      throw new TypeError('video-url: no underlying fetch available')
+      throw new TypeError('video-part: no underlying fetch available')
     }
     return target.call(globalThis, to, from)
   }
@@ -704,7 +714,7 @@ export function apply(ctx, config = {}) {
   log(`installed on outgoing fetch (maxInlineBytes=${String(merged.maxInlineBytes)})`)
 
   if (ctx && typeof ctx.effect === 'function') {
-    ctx.effect(() => dispose, 'video-url: fetch wrapper')
+    ctx.effect(() => dispose, 'video-part: fetch wrapper')
   }
   return { dispose }
 }

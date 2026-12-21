@@ -13,12 +13,12 @@ Two blockers stop a local model from watching video natively:
 
 It wraps the **outgoing `fetch`** on the host (the same `defineProperty` composition demonstrated by [dsh-vision-router](https://github.com/ysr666/dsh-vision-router)'s `lib/fetch-wrapper-lifecycle.js`, MIT) and rewrites video references inside the request body into real `video_url` parts:
 
-- recognizes **both** reference forms: the `dsh-llm` file-handle text emitted for uploaded attachments (verified against the declared byte count and SHA-256 prefix before reading), and the composer's `@path` / `@"path"` mentions;
+- recognizes **both** reference forms: the `dsh-llm` file-handle text emitted for uploaded attachments (byte count checked against the declared size before reading; SHA-256 verified after reading, before inlining), and the composer's `@path` / `@"path"` mentions;
 - reads the raw bytes and inlines them as `data:<mime>;base64,…` in a `video_url` part — no re-encode, no frame extraction;
 - resolves relative mentions against the working directory the request declares;
-- deduplicates: the same file referenced twice is attached once;
+- deduplicates by path and by content digest: the same file — identical path or identical bytes — is attached once; a repeated reference leaves a short note instead;
 - rewrites user **and** tool messages; mentions only in user messages;
-- prepends one system instruction telling the model to watch the video directly instead of running ffmpeg.
+- injects one system instruction telling the model to watch the video directly instead of running ffmpeg (merged into the first existing system message; only unshifted as a new line when no system message exists).
 
 Provider configuration is never modified, so any gateway that passes `video_url` through (verified on Magpie) works.
 
@@ -36,6 +36,7 @@ All optional (defaults shown):
 
 | Key | Default | Meaning |
 |---|---|---|
+| `enabled` | `true` | Master switch. `false` leaves the outgoing fetch completely untouched — no rewrite, no hint. |
 | `maxInlineBytes` | `134217728` (128 MiB) | Videos over this stay as text; they are not inlined. |
 | `onlyModels` | `[]` | Empty = rewrite every request. Non-empty = only requests whose `model` matches. |
 | `workdir` | `process.cwd()` | Base directory for relative `@path` mentions. |
@@ -44,7 +45,7 @@ All optional (defaults shown):
 
 ## Verification
 
-Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at `~/.dsh/logs/video-url.log` (independent of `debug`): it must show `apply:` / `installed on outgoing fetch` at startup and a `rewritten: media=[…]` line for the request. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
+Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at `~/.dsh/logs/video-part.log` (independent of `debug`): it must show `apply:` / `installed on outgoing fetch` at startup and a `rewritten: media=[…]` line for the request. On the wire, the request body must contain a `video_url` part; the model should answer about the video without calling ffmpeg. A `400 unsupported content[].type` from the endpoint means the endpoint does not accept `video_url` parts.
 
 ## Limitations / risks (honest list)
 
@@ -59,13 +60,13 @@ Send a message with `@some/video.mp4`. The plugin keeps an always-on hook log at
 
 一句话：把 DSH 消息里的视频附件与 `@路径` 提及，改写成出线请求里真正的 `video_url` content part，让模型**原生直读视频**——不用代理、不改 provider 配置、不抽帧、不需要 ffmpeg。
 
-**原理**：包装宿主出线 `fetch`（字符串 body 与 `Request` 对象两种形态都拦截），扫描请求体里的两类视频引用——dsh-llm 为上传附件生成的文件句柄文本、编辑器的 `@路径` / `@"路径"` 提及——读原始字节内联为 `data:<mime>;base64,…` 的 `video_url` part；同一文件按内容摘要去重只附一次；并向模型注入一条 system 提示「直接看视频，别跑 ffmpeg」。provider 配置一字不改，所以 Magpie 这类会复写配置的网关也能用。
+**原理**：包装宿主出线 `fetch`（字符串 body 与 `Request` 对象两种形态都拦截），扫描请求体里的两类视频引用——dsh-llm 为上传附件生成的文件句柄文本、编辑器的 `@路径` / `@"路径"` 提及——读原始字节内联为 `data:<mime>;base64,…` 的 `video_url` part；同一路径或同一内容（sha256 摘要）只附一次，重复引用留一条短注记；并向模型注入一条 system 提示「直接看视频，别跑 ffmpeg」。provider 配置一字不改，所以 Magpie 这类会复写配置的网关也能用。
 
 **安装**：见上；装完重启 DSH。
 
-**配置**：全部可选——`maxInlineBytes`（内联上限，默认 128 MiB）、`onlyModels`（只对指定模型生效，默认全部）、`workdir` / `restrictToWorkdir`（相对提及的解析基准与是否限制在工作目录内）、`debug`（记录每次改写决策）。
+**配置**：全部可选——`enabled`（总开关，默认开；`false` 时出线 fetch 完全不碰）、`maxInlineBytes`（内联上限，默认 128 MiB）、`onlyModels`（只对指定模型生效，默认全部）、`workdir` / `restrictToWorkdir`（相对提及的解析基准与是否限制在工作目录内）、`debug`（记录每次改写决策）。
 
-**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-url.log` 启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
+**验证**：发一条带 `@某个视频.mp4` 的消息。常开日志 `~/.dsh/logs/video-part.log`（0.2.1 起改名，旧名 `video-url.log`）启动时应出现 `apply:` / `installed on outgoing fetch`，出线时出现 `rewritten: media=[…]`；模型应直接描述视频内容、不调用文件工具。端点若返回 `400 unsupported content[].type`，说明该端点不收 `video_url`。
 
 **边界**：仅支持 OpenAI Chat Completions 线格式；Messages API 里嵌套的 `tool_result` 不递归改写；宿主若把出线改到别处，包装器静默失效（不报错）。
 
