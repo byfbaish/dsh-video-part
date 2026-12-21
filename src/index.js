@@ -26,6 +26,9 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { currentSessionId, installSessionScope } from './session-scope.js'
+import { createToggleStore } from './toggle-store.js'
+import { installToggleRemote } from './toggle-remote.js'
 
 /**
  * Always-on hook log (independent of `debug`): ctx.logger has no confirmed
@@ -33,7 +36,9 @@ import path from 'node:path'
  * Best effort — any failure here must never affect the request path.
  */
 function makeFileLogger() {
+  const override = process.env.DSH_VIDEO_PART_LOG_FILE
   const candidates = [
+    ...(typeof override === 'string' && override.trim() !== '' ? [override] : []),
     path.join(os.homedir(), '.dsh', 'logs', 'video-part.log'),
     path.join(os.tmpdir(), 'dsh-video-part.log'),
   ]
@@ -636,6 +641,11 @@ export function apply(ctx, config = {}) {
   }
   log(`apply: pid=${process.pid} enabled=${String(merged.enabled)} debug=${String(merged.debug)} maxInlineBytes=${String(merged.maxInlineBytes)} onlyModels=${JSON.stringify(merged.onlyModels)}`)
 
+  // Session toggles and the UI Remote exist even when enabled:false, so the
+  // chat button can show the master switch as disabled instead of vanishing.
+  const toggleStore = createToggleStore({ log })
+  installToggleRemote(ctx, toggleStore, { getGlobalEnabled: () => merged.enabled, log })
+
   if (!merged.enabled) {
     log('disabled by config, outgoing fetch untouched')
     return { dispose: () => {} }
@@ -656,6 +666,15 @@ export function apply(ctx, config = {}) {
   }
 
   const wrapped = async function videoUrlFetch(input, init) {
+    // Per-session switch: fetch calls made while an LLM stream for a session
+    // with its toggle off are forwarded completely untouched (no body read,
+    // no rewrite, no hint) and leave a skip record in the hook log.
+    const sessionId = currentSessionId()
+    if (sessionId !== undefined && !toggleStore.get(sessionId)) {
+      log(`skipped by session toggle: session=${sessionId}`)
+      return forward(input, init)
+    }
+
     // Request-object form: the host's pi-ai wire path calls fetch(request)
     // with init undefined (hook-log evidence 2026-12-21: chat/completions
     // arrives with bodyType=undefined). Clone, rewrite the body, rebuild.
@@ -713,8 +732,16 @@ export function apply(ctx, config = {}) {
   }
   log(`installed on outgoing fetch (maxInlineBytes=${String(merged.maxInlineBytes)})`)
 
-  if (ctx && typeof ctx.effect === 'function') {
-    ctx.effect(() => dispose, 'video-part: fetch wrapper')
+  const disposeSessionScope = installSessionScope(ctx, { log })
+  let disposed = false
+  const cleanup = () => {
+    if (disposed) return
+    disposed = true
+    try { disposeSessionScope() } catch { /* ignore */ }
+    try { dispose() } catch { /* ignore */ }
   }
-  return { dispose }
+  if (ctx && typeof ctx.effect === 'function') {
+    ctx.effect(() => cleanup, 'video-part: fetch wrapper + session scope')
+  }
+  return { dispose: cleanup }
 }

@@ -11,10 +11,15 @@
 //   F. zero side effects on a video-free request (body byte-identical).
 // Run: node scripts/smoke-test.mjs <video-file>
 import { createHash } from 'node:crypto'
-import { copyFile, readFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { apply } from '../src/index.js'
+
+// Keep smoke-test hook logs and session-toggle state out of the real profile.
+const scratch = await mkdtemp(path.join(os.tmpdir(), 'dsh-video-part-smoke-'))
+process.env.DSH_VIDEO_PART_LOG_FILE = path.join(scratch, 'hook.log')
+process.env.DSH_VIDEO_PART_STATE_FILE = path.join(scratch, 'toggles.json')
 
 const video = process.argv[2]
 if (!video) {
@@ -237,6 +242,227 @@ const textOf = (out) =>
   check('J enabled:false — fetch left unwrapped', installedName !== 'videoUrlFetch')
   check('J enabled:false — body passes through untouched', typeof userContent === 'string' && userContent.includes(video))
 }
+
+// K: per-session toggle through the real host Remote receiver + llm/stream scope.
+function makeHostCtx() {
+  const hooks = new Map()
+  const registrations = []
+  let receiver = null
+  const owner = {
+    typert: {
+      register(definition) {
+        registrations.push(definition)
+        return () => {}
+      },
+    },
+    provide(_name, service) {
+      receiver = service
+      return () => { if (receiver === service) receiver = null }
+    },
+    effect(callback) {
+      try { callback() } catch { /* ignore */ }
+    },
+  }
+  const ctx = {
+    effect(callback) {
+      try { callback() } catch { /* ignore */ }
+    },
+    on(event, listener) {
+      if (!hooks.has(event)) hooks.set(event, [])
+      hooks.get(event).push(listener)
+      return () => {
+        const list = hooks.get(event) ?? []
+        const index = list.indexOf(listener)
+        if (index >= 0) list.splice(index, 1)
+      }
+    },
+    inject(services, callback) {
+      if (Array.isArray(services) && services.includes('typert')) callback(owner)
+      return () => {}
+    },
+    logger: () => ({ info: () => {}, warn: () => {} }),
+  }
+  return {
+    ctx,
+    hooks,
+    registrations,
+    get receiver() { return receiver },
+  }
+}
+
+async function readHookLog() {
+  try {
+    return await readFile(process.env.DSH_VIDEO_PART_LOG_FILE, 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+async function runSessionFetch(host, sessionId, bodyObj, { requestForm = false } = {}) {
+  const bodyText = JSON.stringify(bodyObj)
+  const produce = () => (async function* () {
+    if (requestForm) {
+      await globalThis.fetch(new Request('http://127.0.0.1:3425/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: bodyText,
+      }))
+    } else {
+      await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: bodyText,
+      })
+    }
+    yield 'done'
+  })()
+  let stream = produce()
+  if (sessionId !== undefined) {
+    const listeners = host.hooks.get('llm/stream') ?? []
+    for (let index = listeners.length - 1; index >= 0; index -= 1) {
+      const listener = listeners[index]
+      stream = listener({ sessionId }, () => stream)
+    }
+  }
+  for await (const _item of stream) { /* consume to drive the stream */ }
+}
+
+{
+  const host = makeHostCtx()
+  const prevFetch = globalThis.fetch
+  const bodies = []
+  const stubFetch = async (input, init) => {
+    if (typeof input === 'string') bodies.push(init?.body ?? null)
+    else if (input && typeof input.clone === 'function') bodies.push(await input.clone().text())
+    return new Response('ok', { status: 200 })
+  }
+  globalThis.fetch = stubFetch
+  const bodyObj = {
+    model: 'test-model',
+    messages: [...baseMessages(), { role: 'user', content: `describe this: ${realHandle}` }],
+  }
+  const originalText = JSON.stringify(bodyObj)
+  const handle = apply(host.ctx, { debug: false })
+  check(
+    'K host Remote registered (2 methods, namespace bound)',
+    host.registrations.length === 1 &&
+      host.registrations[0].invocations.length === 2 &&
+      host.receiver?.typertRemote?.serviceKey === 'videoPartToggle' &&
+      host.receiver?.typertRemote?.namespace === 'videoPartToggle',
+  )
+  const viewA0 = await host.receiver.view('sess-A', new AbortController().signal)
+  check('K fresh session defaults to enabled:true', viewA0.enabled === true && viewA0.globalEnabled === true)
+
+  let before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-A', bodyObj)
+  let slice = (await readHookLog()).slice(before)
+  check(
+    'K enabled session A is rewritten',
+    bodies.at(-1) !== originalText && bodies.at(-1).includes('"video_url"'),
+  )
+  check(
+    'K enabled session A log has rewritten: and no skip',
+    slice.includes('rewritten: media=') && !slice.includes('skipped by session toggle'),
+  )
+
+  const setOff = await host.receiver.set('sess-A', false, new AbortController().signal)
+  check('K set(A,false) returns enabled:false', setOff.enabled === false && setOff.globalEnabled === true)
+  before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-A', bodyObj)
+  slice = (await readHookLog()).slice(before)
+  check('K session A off -> body byte-identical passthrough', bodies.at(-1) === originalText)
+  check(
+    'K session A off -> log has skip record and no rewritten:',
+    slice.includes('skipped by session toggle: session=sess-A') && !slice.includes('rewritten:'),
+  )
+
+  before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-A', bodyObj, { requestForm: true })
+  slice = (await readHookLog()).slice(before)
+  check(
+    'K session A off (Request form) -> unchanged body + skip record',
+    bodies.at(-1) === originalText &&
+      slice.includes('skipped by session toggle: session=sess-A') &&
+      !slice.includes('rewritten:'),
+  )
+
+  before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-B', bodyObj)
+  slice = (await readHookLog()).slice(before)
+  check(
+    'K session B unaffected while A is off',
+    bodies.at(-1) !== originalText &&
+      bodies.at(-1).includes('"video_url"') &&
+      slice.includes('rewritten: media=') &&
+      !slice.includes('skipped by session toggle'),
+  )
+
+  const setOn = await host.receiver.set('sess-A', true, new AbortController().signal)
+  before = (await readHookLog()).length
+  await runSessionFetch(host, 'sess-A', bodyObj)
+  slice = (await readHookLog()).slice(before)
+  check(
+    'K set(A,true) resumes rewrite in session A',
+    setOn.enabled === true &&
+      bodies.at(-1) !== originalText &&
+      bodies.at(-1).includes('"video_url"') &&
+      slice.includes('rewritten: media=') &&
+      !slice.includes('skipped by session toggle'),
+  )
+
+  await host.receiver.set('sess-A', false, new AbortController().signal)
+  handle.dispose()
+  check('K dispose restores fetch', globalThis.fetch === stubFetch)
+  const host2 = makeHostCtx()
+  const handle2 = apply(host2.ctx, { debug: false })
+  const viewA2 = await host2.receiver.view('sess-A', new AbortController().signal)
+  check('K toggle state persists across host restart', viewA2.enabled === false && viewA2.globalEnabled === true)
+  before = (await readHookLog()).length
+  await runSessionFetch(host2, 'sess-A', bodyObj)
+  slice = (await readHookLog()).slice(before)
+  check(
+    'K persisted off state skips after restart',
+    bodies.at(-1) === originalText &&
+      slice.includes('skipped by session toggle: session=sess-A') &&
+      !slice.includes('rewritten:'),
+  )
+
+  await globalThis.fetch('http://127.0.0.1:3425/v1/chat/completions', {
+    method: 'POST',
+    body: originalText,
+  })
+  check(
+    'K non-session fetch keeps default-on rewrite',
+    bodies.at(-1) !== originalText && bodies.at(-1).includes('"video_url"'),
+  )
+  handle2.dispose()
+
+  const host3 = makeHostCtx()
+  const handle3 = apply(host3.ctx, { debug: false, enabled: false })
+  const unwrappedName = globalThis.fetch.name
+  const viewC0 = await host3.receiver.view('sess-C', new AbortController().signal)
+  const setC = await host3.receiver.set('sess-C', false, new AbortController().signal)
+  const viewC1 = await host3.receiver.view('sess-C', new AbortController().signal)
+  const persisted = JSON.parse(await readFile(process.env.DSH_VIDEO_PART_STATE_FILE, 'utf8'))
+  check('K global enabled:false leaves fetch unwrapped', unwrappedName !== 'videoUrlFetch')
+  check(
+    'K global enabled:false view reports globalEnabled:false',
+    host3.registrations.length === 1 && viewC0.globalEnabled === false && viewC0.enabled === true,
+  )
+  check(
+    'K global enabled:false set is a no-op (button ineffective)',
+    setC.globalEnabled === false &&
+      setC.enabled === true &&
+      viewC1.enabled === true &&
+      persisted.sessions['sess-C'] === undefined,
+  )
+  await runSessionFetch(host3, 'sess-C', bodyObj)
+  check('K global enabled:false request untouched', bodies.at(-1) === originalText)
+  handle3.dispose()
+  globalThis.fetch = prevFetch
+}
+
+await rm(scratch, { recursive: true, force: true })
 
 console.log(failures === 0 ? 'SMOKE TEST PASS' : `SMOKE TEST FAIL (${String(failures)})`)
 process.exit(failures === 0 ? 0 : 1)

@@ -19,6 +19,12 @@
 - [x] 8. 豆包顾问发版前终检（W169，HEAD `d85b8b1`）：结论「修后再推」，三条阻塞——①git 历史里残留私人盘符路径（旧名 dsh-video-url 的本地仓路径）与三个旧 tarball blob（脱敏只做了 HEAD）②旧名残留（LICENSE 署名行、src 的 export name / vendor / logger / effect / 日志 slug）③README 三处措辞与实现不符（SHA-256 校验时点、hint 是并入非前插、去重＝路径键＋内容摘要双键）
 - [x] 8a. 0.2.1 修复（2026-12-21）：新增 `enabled` 总开关（主人要求，仿 vision-router 开关语义；`false` 时完全不装包装器，冒烟新增 J 组 2 断言）；身份字符串统一为 `video-part`（export name / vendor / ctx.logger / effect 标签 / 错误文案 / 日志文件改名 `video-part.log`）；README 三处措辞修正；LICENSE 署名行改 `dsh-video-part contributors`
 - [x] 8b. 交管家 push：先重写历史脱敏（历史里旧路径＋旧 tarball blob；团队规矩＝扫描脚本＋pre-commit 钩子只拦新增）→ README `github:<you>` 占位换真实 owner → 推 public 仓 `dsh-video-part`
+- [ ] 9. 0.3.0 每会话视频开关（分支 `feat/ui-toggle`，不碰 main）：
+  - 宿主侧：`src/toggle-store.js`（每会话开关持久化，默认 `~/.dsh/video-part-toggles.json`，`DSH_VIDEO_PART_STATE_FILE` 可覆盖）、`src/session-scope.js`（`llm/stream` waterfall 的 `options.sessionId`＋`AsyncLocalStorage`，异步迭代逐步绑定作用域）、`src/toggle-remote.js`（宿主 Typert Remote `videoPartToggle` view/set）、`src/index.js`（fetch 顶部按会话跳过并记 `skipped by session toggle`；全局 `enabled:false` 仍注册 Remote 供 UI 显示禁用但不装 fetch 包装器）
+  - 客户端：`src/client.js`（模型选择器旁 `conversation.input.right`「视频」开关，`dsh-video-part` 样式与中英文提示）；`package.json` 增 `./client` 导出与 `dsh.client`
+  - 语义：默认开、按会话持久化、其他会话隔离、`onlyModels` 不变；全局 `enabled:false` 压过按钮
+  - 测试：`scripts/smoke-test.mjs` 增 K 组 18 条会话态断言，合计 39 PASS / 0 FAIL；真实宿主 web + mock OpenAI 端到端验证（按钮位置、关→透传、开→改写、第二会话不受影响、重启持久化、全局关闭按钮失效）通过
+  - 待办：分支提交待阿岩验收后合并（不合并 main、不 push）
 
 ## 已知风险（开源前须向用户说明的）
 
