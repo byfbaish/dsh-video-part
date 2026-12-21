@@ -84,7 +84,7 @@ window.__ModuleLoader__.load({
       '.vp-video-toggle:focus-visible{outline:var(--dsw-focus-ring-width) solid ' +
       'var(--dsw-focus-ring-color,var(--dsw-alias-brand-primary));outline-offset:2px}' +
       '.vp-video-toggle:disabled,.vp-video-toggle[aria-disabled="true"]{cursor:default}' +
-      '.vp-video-toggle[data-dimmed="true"]{opacity:.45}' +
+      '.vp-video-toggle[data-dimmed="true"]{opacity:.65}' +
       '.vp-video-toggle[data-active="true"]{color:var(--dsw-alias-label-primary);' +
       'background:var(--dsw-alias-button-ghost-active-fill);' +
       'box-shadow:inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border)}' +
@@ -186,7 +186,15 @@ window.__ModuleLoader__.load({
     const FAILED_SNAPSHOT = { status: 'failed', api: null }
     const getFailedSnapshot = () => FAILED_SNAPSHOT
 
-    const ICON_PATH = 'M5 3.5v9l7.5-4.5L5 3.5z'
+    // Solid video-camera glyph used when this session's toggle is on.
+    const ICON_VIDEO_PATH =
+      'M3.75 3.5h4.25a2.25 2.25 0 0 1 2.25 2.25v4.5a2.25 2.25 0 0 1-2.25 2.25H3.75A2.25 2.25 0 0 1 1.5 10.25v-4.5A2.25 2.25 0 0 1 3.75 3.5z' +
+      'M10.25 7l3.38-1.9a.8.8 0 0 1 1.12.72v4.36a.8.8 0 0 1-1.12.72L10.25 9z'
+    // Outlined camera + top-left to bottom-right slash used for off/disabled states.
+    const ICON_VIDEO_OFF_PATH =
+      'M3.75 3.5h4.25a2.25 2.25 0 0 1 2.25 2.25v4.5a2.25 2.25 0 0 1-2.25 2.25H3.75A2.25 2.25 0 0 1 1.5 10.25v-4.5A2.25 2.25 0 0 1 3.75 3.5z' +
+      'M10.25 7l3.38-1.9a.8.8 0 0 1 1.12.72v4.36a.8.8 0 0 1-1.12.72L10.25 9' +
+      'M2.5 2.5L13.5 13.5'
 
     function ToggleButton(props) {
       const bridge = props.bridge
@@ -291,9 +299,9 @@ window.__ModuleLoader__.load({
       const glyph = h('span', { className: 'vp-video-toggle-glyph', 'aria-hidden': 'true' },
         active
           ? h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'currentColor' },
-              h('path', { d: ICON_PATH }))
+              h('path', { d: ICON_VIDEO_PATH }))
           : h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-              h('path', { d: ICON_PATH, strokeLinejoin: 'round' })),
+              h('path', { d: ICON_VIDEO_OFF_PATH, strokeLinecap: 'round', strokeLinejoin: 'round' })),
       )
 
       return h('button', {
