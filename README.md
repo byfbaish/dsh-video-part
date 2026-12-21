@@ -13,10 +13,14 @@ Two blockers stop a local model from watching video natively:
 
 It wraps the **outgoing `fetch`** on the host (the same `defineProperty` composition demonstrated by [dsh-vision-router](https://github.com/ysr666/dsh-vision-router)'s `lib/fetch-wrapper-lifecycle.js`, MIT) and rewrites video references inside the request body into real `video_url` parts:
 
-- finds `@path` / `@"path"` mentions with a video extension in **user messages only**;
+- recognizes **both** reference forms: the `dsh-llm` file-handle text emitted for uploaded attachments (verified against the declared byte count and SHA-256 prefix before reading), and the composer's `@path` / `@"path"` mentions;
 - reads the raw bytes and inlines them as `data:<mime>;base64,…` in a `video_url` part — no re-encode, no frame extraction;
-- replaces the mention with `[video: name]` and appends a short instruction telling the model to watch the video directly instead of running ffmpeg;
-- forwards everything else untouched. Provider configuration is never modified, so any gateway that passes `video_url` through (verified on Magpie) works.
+- resolves relative mentions against the working directory the request declares;
+- deduplicates: the same file referenced twice is attached once;
+- rewrites user **and** tool messages; mentions only in user messages;
+- prepends one system instruction telling the model to watch the video directly instead of running ffmpeg.
+
+Provider configuration is never modified, so any gateway that passes `video_url` through (verified on Magpie) works.
 
 ## Install
 
@@ -45,7 +49,6 @@ Send a message with `@some/video.mp4`. With `debug: true`, the host log must sho
 
 - The wrapper assumes the host's LLM egress goes through `globalThis.fetch`. This is true for the current runtime family (dsh-vision-router relies on the same surface), but a future host change could move egress elsewhere — the wrapper then silently does nothing (no crash).
 - Base64 inlining grows the request body by ~33%; endpoints with small body limits may reject large videos. Tune `maxInlineBytes`.
-- Only text `@mentions` are rewritten. Uploaded attachments that serialize as opaque handles (not `@path`) are **not yet handled** — pending verification of the exact handle grammar.
 - Every request body containing `"messages"` is JSON-parsed once; the cost is one parse per egress call.
 
 ## Attribution
