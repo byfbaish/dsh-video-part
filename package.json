@@ -1,0 +1,28 @@
+{
+  "name": "dsh-video-url",
+  "version": "0.1.0",
+  "description": "Native video_url input for DeepSeek Harness: video attachments and @mentions become real video_url content parts on the wire. No proxy, no provider settings changes.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "video",
+    "video_url",
+    "multimodal",
+    "plugin"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.4.0"
+  }
+}

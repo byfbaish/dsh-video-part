@@ -1,0 +1,10 @@
+# dsh-video-url bundle layer.
+#
+# Pure additive: installs the plugin module row. No core line is replaced or
+# disabled. The plugin wraps the outgoing fetch on the host, so it needs no
+# provider Base URL change and no webServer route — it composes with whatever
+# provider configuration Magpie (or any other gateway) writes.
+- insert:
+    - id: video-url
+      name: dsh-video-url
+      config: {}
