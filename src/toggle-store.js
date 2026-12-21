@@ -1,8 +1,9 @@
 // Per-session video rewrite toggle store.
 //
-// Absent entry = enabled (the pre-0.3.0 behavior). Only explicit per-session
-// values are persisted, as a small JSON file written atomically so a crash
-// never leaves a half-written state file.
+// Absent entry = disabled: video inlining is opt-in per session (default off,
+// like the vision toggle). Only explicit per-session values are persisted, as
+// a small JSON file written atomically so a crash never leaves a half-written
+// state file.
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -69,9 +70,9 @@ export function createToggleStore(options = {}) {
   return {
     file,
     get(sessionId) {
-      if (typeof sessionId !== 'string' || sessionId === '') return true
+      if (typeof sessionId !== 'string' || sessionId === '') return false
       const value = states.get(sessionId)
-      return typeof value === 'boolean' ? value : true
+      return typeof value === 'boolean' ? value : false
     },
     set(sessionId, enabled) {
       if (typeof sessionId !== 'string' || sessionId === '') return false

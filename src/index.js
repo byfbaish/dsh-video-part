@@ -666,12 +666,13 @@ export function apply(ctx, config = {}) {
   }
 
   const wrapped = async function videoUrlFetch(input, init) {
-    // Per-session switch: fetch calls made while an LLM stream for a session
-    // with its toggle off are forwarded completely untouched (no body read,
-    // no rewrite, no hint) and leave a skip record in the hook log.
+    // Per-session switch (default off): fetch calls made while an LLM stream
+    // for a session with its toggle off — including non-session direct calls —
+    // are forwarded completely untouched (no body read, no rewrite, no hint)
+    // and leave a skip record in the hook log.
     const sessionId = currentSessionId()
-    if (sessionId !== undefined && !toggleStore.get(sessionId)) {
-      log(`skipped by session toggle: session=${sessionId}`)
+    if (!toggleStore.get(sessionId)) {
+      log(`skipped by session toggle: session=${sessionId ?? 'non-session'}`)
       return forward(input, init)
     }
 
