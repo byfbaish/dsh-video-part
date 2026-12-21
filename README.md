@@ -39,6 +39,7 @@ All optional (defaults shown):
 | `maxInlineBytes` | `134217728` (128 MiB) | Videos over this stay as text; they are not inlined. |
 | `onlyModels` | `[]` | Empty = rewrite every request. Non-empty = only requests whose `model` matches. |
 | `workdir` | `process.cwd()` | Base directory for relative `@path` mentions. |
+| `restrictToWorkdir` | `false` | When true, mentions outside the workdir subtree are refused. |
 | `debug` | `false` | Log every rewrite decision. |
 
 ## Verification
@@ -50,6 +51,9 @@ Send a message with `@some/video.mp4`. With `debug: true`, the host log must sho
 - The wrapper assumes the host's LLM egress goes through `globalThis.fetch`. This is true for the current runtime family (dsh-vision-router relies on the same surface), but a future host change could move egress elsewhere — the wrapper then silently does nothing (no crash).
 - Base64 inlining grows the request body by ~33%; endpoints with small body limits may reject large videos. Tune `maxInlineBytes`.
 - Every request body containing `"messages"` is JSON-parsed once; the cost is one parse per egress call.
+- Only the OpenAI Chat Completions wire shape is supported. Tool results nested inside a Messages-API `tool_result.content` array are not rewritten (a video handle inside a tool result would be missed). The current desktop-profile main path (pi-ai openai-completions) is covered.
+- Only string request bodies are intercepted (`fetch(new Request(...))`, Buffer, or Uint8Array bodies pass through untouched).
+- Absolute-path `@` mentions are read as given (they can point anywhere on disk). Set `restrictToWorkdir: true` to refuse mentions outside the working-directory subtree.
 
 ## Attribution
 

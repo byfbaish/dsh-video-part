@@ -6,7 +6,7 @@
 - [x] 2. 仓库初始化（`the initial local repo`，main 分支）＋ fetch 包装骨架
 - [x] 3. 从 GitHub 取 dsh-native-video 源码，提取句柄文法（`[File … sha256:…]`）、SHA-256 校验、cwd 解析、去重、system 提示规则
 - [x] 4. 双形态改写实现（文件句柄＋@提及）＋ 冒烟测试通过（2.66MB 真视频，去重生效）
-- [ ] 5. 豆包评审：把 `src/index.js` 递给它过一遍（脱敏：不带主人私人路径）；意见回来逐条判收
+- [x] 5. 豆包评审（W159，DeepSeek V4.1 Flash）：18 条发现。处置——已修 14 条：Config 改 Standard Schema（cordis 4.2 只认此形态）、句柄正则收尾放宽（对照宿主 dsh-llm fileHandleText 实文验证：路径后还有解释性后缀）、`ctx.on('dispose')`→`ctx.effect`、fetch 包装照搬 vision-router 完整生命周期（WeakMap＋live descriptor＋属性比对）、去重改 realpath 键且先查后读、单次读取同缓冲校验、无视频不注提示、提示并入首条 system、mention 左边界＋迭代截尾、配置逐键校验、ctx.logger、空内容防护、非视频句柄不计 unmatched。文档化 3 条：tool_result 嵌套不递归（只支持 OpenAI chat 形状）、body 仅字符串、绝对路径提及默认放行（新增 `restrictToWorkdir` 可收紧）。冒烟测试升级为 10 项断言（含宿主原样句柄文本、括号尾缀、去重、提示合并、超限拒绝、零副作用），全过。
 - [ ] 6. 实机验证：装进 desktop profile → 真发一条带视频的消息 → 核 Magpie 透传 `video_url`、模型直读不找 ffmpeg（宿主日志为证）
 - [ ] 7. README 补中文说明（可选，视开源需要）
 - [ ] 8. 推 GitHub：仓库名与可见性由主人拍板后才 push

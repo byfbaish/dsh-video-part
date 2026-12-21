@@ -10,40 +10,47 @@
 //      actively manage provider settings and overwrite manual edits, leaving
 //      the proxy with no slot.
 //
-// This plugin takes the third way: it wraps the outgoing fetch on the host
-// (the same defineProperty composition demonstrated by dsh-vision-router's
-// lib/fetch-wrapper-lifecycle.js, MIT) and rewrites video references inside
-// the request body into real `video_url` content parts (raw bytes, base64
-// data URL). Provider settings are never touched; the gateway just passes the
-// video_url parts through to an endpoint that understands them.
+// This plugin takes the third way: it wraps the outgoing fetch on the host and
+// rewrites video references inside the request body into real `video_url`
+// content parts (raw bytes, base64 data URL). Provider settings are never
+// touched; the gateway just passes the video_url parts through to an endpoint
+// that understands them.
 //
-// Rewrite rules adapted from dsh-native-video's index.js (MIT):
-//   - two reference forms: the dsh-llm file handle text emitted for uploaded
-//     attachments, and the composer's @path / @"path" mentions;
-//   - file handles are verified (declared byte count + SHA-256 prefix) before
-//     any bytes are read;
-//   - relative mentions resolve against the working directory the request
-//     declares in its system messages;
-//   - user AND tool messages are rewritten (mentions only in user messages);
-//   - one digest is attached once per request (dedup);
-//   - a system instruction tells the model to watch the video directly
-//     instead of shelling out to ffmpeg.
+// Rewrite rules adapted from dsh-native-video's index.js (MIT); the fetch
+// wrapper lifecycle follows dsh-vision-router's lib/fetch-wrapper-lifecycle.js
+// (MIT): register installations in a WeakMap, resolve live descriptors through
+// accessors, and restore only while our wrapper still owns the surface.
 
 import { createHash } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 export const name = 'video-url'
 export const inject = ['llm']
 
+/**
+ * Cordis 4.x validates plugin Config through Standard Schema. A hand-rolled
+ * schema keeps this plugin dependency-free: validate passes the object
+ * through; per-key bounds are enforced in apply().
+ */
 export const Config = {
+  '~standard': {
+    version: 1,
+    vendor: 'dsh-video-url',
+    validate: (value) => ({ value: value !== null && typeof value === 'object' ? value : {} }),
+  },
+}
+
+const DEFAULTS = {
   // Upper bound for one inlined video, in bytes. Default 128 MiB.
   maxInlineBytes: 134217728,
   // If non-empty, only rewrite requests whose `model` matches one of these.
   onlyModels: [],
   // Base directory for relative @path mentions when the request declares none.
   workdir: '',
-  // Log every rewrite decision to the host log.
+  // When true, mentions outside the workdir subtree are refused.
+  restrictToWorkdir: false,
+  // Log every rewrite decision.
   debug: false,
 }
 
@@ -65,23 +72,28 @@ const VIDEO_MIME = {
 }
 
 /**
- * The exact handle text dsh-llm emits for one stored file (dsh-native-video's
- * FILE_HANDLE, MIT): quoted name, declared bytes, SHA-256 prefix, saved path.
+ * The handle text dsh-llm emits for one stored file. Verified against the
+ * installed host (dsh-llm/lib/index.js fileHandleText): the handle ends at
+ * the quoted saved path; the explanatory suffix after it varies by host
+ * version, so the regex stops at the closing quote.
  */
 const FILE_HANDLE =
-  /\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([0-9a-fA-F]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")\]/g
+  /\[File ("(?:[^"\\]|\\.)*") \((\d+) bytes, sha256:([0-9a-fA-F]{8})\): verbatim read-only copy saved at ("(?:[^"\\]|\\.)*")/g
 
-/** The composer's @mention grammar (dsh-file-reference formatFileMention). */
-const MENTION = /@(?:"([^"\n]+)"|([^\s@]+))/g
+/** The composer's @mention grammar, with a left boundary. */
+const MENTION = /(?:^|\s)@(?:"([^"\n]+)"|([^\s@]+))/g
 
-/** Prose punctuation after a bare mention that is not part of the path. */
-const MENTION_TRAILING = /[.,;:!?，。；：！？、）】》>]+$/
+/**
+ * Punctuation prose puts after a bare mention that is not part of the path.
+ * Trimmed iteratively until the remaining text has a known video extension.
+ */
+const MENTION_TRAILING = /[.,;:!?，。；：！？、）】》>)\]}"'”’]+$/
 
 /** The system-prompt line naming the session working directory. */
 const CWD_LINE = /Current working directory: ("(?:[^"\\]|\\.)*")/g
 
 const MEDIA_HINT =
-  'Native media is attached directly as video parts in this conversation. ' +
+  ' Native media is attached directly as video parts in this conversation. ' +
   'Inspect those parts directly; do not run ffmpeg, extract frames, or ' +
   'otherwise re-process an attached video to examine it.'
 
@@ -98,6 +110,10 @@ function quotedValue(segment) {
 
 function extOf(p) {
   return path.extname(p).toLowerCase()
+}
+
+function isVideo(p) {
+  return VIDEO_MIME[extOf(p)] !== undefined
 }
 
 function modelMatches(onlyModels, model) {
@@ -136,21 +152,29 @@ function mentionPath(cwd, raw) {
   return path.resolve(cwd, value)
 }
 
-async function sha256Of(file) {
-  const { createReadStream } = await import('node:fs')
-  const hash = createHash('sha256')
-  await new Promise((resolve, reject) => {
-    const stream = createReadStream(file)
-    stream.on('data', (chunk) => hash.update(chunk))
-    stream.on('end', resolve)
-    stream.on('error', reject)
-  })
-  return hash.digest('hex')
+/** Canonical dedup key: realpath, case-folded on Windows. */
+async function dedupKey(file) {
+  let resolved = file
+  try {
+    resolved = await realpath(file)
+  } catch {
+    // Unreadable path: fall back to the given form.
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+/** Read a file once; returns the Buffer or undefined. */
+async function readOne(file) {
+  try {
+    return await readFile(file)
+  } catch {
+    return undefined
+  }
 }
 
 /**
- * Verify one candidate file and build its content part.
- * @returns { parts?, tooLarge?, summary? } or undefined when unusable.
+ * Verify one candidate file (single read; identity checked against the same
+ * buffer that will be sent) and build its content part.
  */
 async function resolveVideo(config, candidate, identity) {
   const mime = VIDEO_MIME[extOf(candidate)]
@@ -171,24 +195,23 @@ async function resolveVideo(config, candidate, identity) {
       },
     }
   }
+  const bytes = await readOne(candidate)
+  if (bytes === undefined) return undefined
+  if (bytes.length > config.maxInlineBytes) return undefined
   if (identity?.expectedDigest !== undefined) {
-    const digest = await sha256Of(candidate)
+    const digest = createHash('sha256').update(bytes).digest('hex')
     if (digest.slice(0, 8) !== identity.expectedDigest.toLowerCase()) return undefined
   }
-  const bytes = await readFile(candidate)
+  const displayName = identity?.displayName ?? path.basename(candidate)
   return {
     parts: [
       {
         type: 'text',
-        text: `Video ${JSON.stringify(identity?.displayName ?? path.basename(candidate))} (${String(size)} bytes) is attached natively below.`,
+        text: `Video ${JSON.stringify(displayName)} (${String(bytes.length)} bytes) is attached natively below.`,
       },
       { type: 'video_url', video_url: { url: `data:${mime};base64,${bytes.toString('base64')}` } },
     ],
-    summary: {
-      name: identity?.displayName ?? path.basename(candidate),
-      bytes: size,
-      mime,
-    },
+    summary: { name: displayName, bytes: bytes.length, mime },
   }
 }
 
@@ -198,6 +221,11 @@ function tooLargeNote(name, bytes, limit) {
     type: 'text',
     text: `[Video ${JSON.stringify(name)} is ${String(bytes)} bytes, above the ${String(limit)} bytes this plugin can send inline, so it was not attached. Ask the user to compress, trim, or split it before resending.]`,
   }
+}
+
+/** Short marker left when a reference was already attached in this request. */
+function dedupNote(name) {
+  return { type: 'text', text: `[video: ${name} — already attached above]` }
 }
 
 /** Replace every file handle in one text value with native parts. */
@@ -211,13 +239,18 @@ async function rewriteHandles(config, text, info, seen) {
   for (const match of matches) {
     const displayName = quotedValue(match[1])
     const file = quotedValue(match[4])
+    if (!isVideo(file ?? '') || displayName === undefined || file === undefined) continue
     const identity = {
       displayName,
       expectedBytes: Number(match[2]),
       expectedDigest: match[3],
     }
-    if (displayName === undefined || file === undefined) {
-      info.unmatched += 1
+    const key = await dedupKey(file)
+    if (seen.has(key)) {
+      if (match.index > cursor) parts.push({ type: 'text', text: text.slice(cursor, match.index) })
+      parts.push(dedupNote(displayName))
+      cursor = match.index + match[0].length
+      changed = true
       continue
     }
     let resolved
@@ -239,13 +272,7 @@ async function rewriteHandles(config, text, info, seen) {
       info.refused.push({ name, bytes })
       continue
     }
-    const digestKey = path.resolve(file)
-    if (seen.has(digestKey)) {
-      cursor = match.index + match[0].length
-      changed = true
-      continue
-    }
-    seen.add(digestKey)
+    seen.add(key)
     parts.push(...resolved.parts)
     cursor = match.index + match[0].length
     changed = true
@@ -267,16 +294,37 @@ async function rewriteMentions(config, text, info, seen, cwd) {
   for (const match of matches) {
     let raw = match[1] ?? match[2] ?? ''
     let end = match.index + match[0].length
-    if (match[1] === undefined) {
+    // Trim prose punctuation iteratively until a known video extension remains.
+    while (raw !== '' && !isVideo(raw)) {
       const trimmed = raw.replace(MENTION_TRAILING, '')
-      if (trimmed !== raw) {
-        end -= raw.length - trimmed.length
-        raw = trimmed
-      }
+      if (trimmed === raw) break
+      end -= raw.length - trimmed.length
+      raw = trimmed
     }
     const candidate = mentionPath(cwd, raw)
-    if (candidate === undefined || VIDEO_MIME[extOf(candidate)] === undefined) {
+    if (candidate === undefined || !isVideo(candidate)) {
       info.unresolved += 1
+      continue
+    }
+    if (config.restrictToWorkdir && cwd) {
+      const root = path.resolve(cwd)
+      let real
+      try {
+        real = await realpath(candidate)
+      } catch {
+        real = undefined
+      }
+      if (real === undefined || !(real === root || real.startsWith(root + path.sep))) {
+        info.unresolved += 1
+        continue
+      }
+    }
+    const key = await dedupKey(candidate)
+    if (seen.has(key)) {
+      if (match.index > cursor) parts.push({ type: 'text', text: text.slice(cursor, match.index) })
+      parts.push(dedupNote(path.basename(candidate)))
+      cursor = end
+      changed = true
       continue
     }
     let resolved
@@ -295,13 +343,7 @@ async function rewriteMentions(config, text, info, seen, cwd) {
       info.refused.push({ name, bytes })
       continue
     }
-    const digestKey = candidate
-    if (seen.has(digestKey)) {
-      cursor = end
-      changed = true
-      continue
-    }
-    seen.add(digestKey)
+    seen.add(key)
     parts.push(...resolved.parts)
     cursor = end
     changed = true
@@ -330,6 +372,30 @@ async function rewriteText(config, text, info, seen, cwd, allowMentions) {
     next.push(part)
   }
   return changed ? next : undefined
+}
+
+/** Attach the media hint to the first system message, or insert one. */
+function injectHint(body) {
+  const firstSystem = body.messages.find(
+    (m) => m?.role === 'system' && (typeof m.content === 'string' || Array.isArray(m.content)),
+  )
+  if (typeof body.system === 'string') {
+    if (!body.system.includes(HINT_MARKER)) body.system = `${body.system}${MEDIA_HINT}`
+    return
+  }
+  if (firstSystem === undefined) {
+    body.messages.unshift({ role: 'system', content: MEDIA_HINT.trim() })
+    return
+  }
+  if (typeof firstSystem.content === 'string') {
+    if (!firstSystem.content.includes(HINT_MARKER)) {
+      firstSystem.content = `${firstSystem.content}${MEDIA_HINT}`
+    }
+    return
+  }
+  // Array content: skip if the hint is already there, else append a text part.
+  const has = firstSystem.content.some((p) => p?.type === 'text' && p.text?.includes?.(HINT_MARKER))
+  if (!has) firstSystem.content.push({ type: 'text', text: MEDIA_HINT.trim() })
 }
 
 /** Rewrite the whole request body in place; returns whether anything changed. */
@@ -376,29 +442,53 @@ async function rewriteBody(body, config, log) {
   }
 
   if (!changed) return false
-  const hasHint = body.messages.some(
-    (m) =>
-      m?.role === 'system' &&
-      (typeof m.content === 'string'
-        ? m.content.includes(HINT_MARKER)
-        : Array.isArray(m.content) &&
-          m.content.some((p) => p?.type === 'text' && p.text?.includes?.(HINT_MARKER))),
-  )
-  if (!hasHint) {
-    body.messages.unshift({ role: 'system', content: MEDIA_HINT })
-  }
+  // Only claim "media attached" when at least one video actually went out.
+  if (info.media.length > 0) injectHint(body)
   log(
     `rewritten: media=${JSON.stringify(info.media)} refused=${JSON.stringify(info.refused)} unmatched=${String(info.unmatched)} unresolved=${String(info.unresolved)}`,
   )
   return true
 }
 
-/**
- * Simplified install/restore on top of globalThis.fetch, following
- * dsh-vision-router's lib/fetch-wrapper-lifecycle.js (MIT): publish via
- * defineProperty, never call a foreign accessor's setter, and restore the
- * exact previous descriptor only while our wrapper still owns the surface.
- */
+// ---------------------------------------------------------------------------
+// Fetch wrapper lifecycle — semantics copied from dsh-vision-router's
+// lib/fetch-wrapper-lifecycle.js (MIT): WeakMap registration so abandoned
+// chains can be collected, live descriptor resolution through accessors, and
+// restoration only while our wrapper still owns the surface.
+// ---------------------------------------------------------------------------
+
+const installations = new WeakMap()
+
+function livePreviousDescriptor(descriptor) {
+  let previous = descriptor
+  while (previous && Object.hasOwn(previous, 'value')) {
+    const installation = installations.get(previous.value)
+    if (!installation?.disposed) break
+    previous = installation.previous
+  }
+  return previous
+}
+
+/** Capture the current fetch through its accessor, if it has one. */
+function captureFetchDelegate(target = globalThis) {
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'fetch')
+  const current = target.fetch
+  if (typeof current !== 'function' || typeof descriptor?.get !== 'function') return current
+  return (input, init) =>
+    Reflect.apply(Reflect.apply(descriptor.get, target, []), target, [input, init])
+}
+
+function sameSurface(current, installed) {
+  return (
+    current !== undefined &&
+    Object.hasOwn(current, 'value') &&
+    current.value === installed.value &&
+    current.configurable === installed.configurable &&
+    current.enumerable === installed.enumerable &&
+    current.writable === installed.writable
+  )
+}
+
 function installFetchWrapper(wrapped) {
   const target = globalThis
   const previous = Object.getOwnPropertyDescriptor(target, 'fetch')
@@ -415,30 +505,39 @@ function installFetchWrapper(wrapped) {
           value: wrapped,
         }
   Object.defineProperty(target, 'fetch', installed)
-  let disposed = false
+  const installation = { previous, disposed: false }
+  installations.set(wrapped, installation)
   return () => {
-    if (disposed) return
-    disposed = true
+    if (installation.disposed) return
+    installation.disposed = true
     const current = Object.getOwnPropertyDescriptor(target, 'fetch')
-    if (!current || !Object.hasOwn(current, 'value') || current.value !== wrapped) return
-    if (previous) Object.defineProperty(target, 'fetch', previous)
+    if (!sameSurface(current, installed)) return
+    const restore = livePreviousDescriptor(previous)
+    if (restore) Object.defineProperty(target, 'fetch', restore)
     else delete target.fetch
   }
 }
 
 export function apply(ctx, config = {}) {
-  const merged = { ...Config, ...config }
-  const previousFetch = globalThis.fetch
-  const log = merged.debug
-    ? (msg) => {
-        try {
-          ctx?.log?.(`[video-url] ${msg}`)
-        } catch {
-          console.log(`[video-url] ${msg}`)
-        }
-      }
-    : () => {}
+  const raw = config !== null && typeof config === 'object' ? config : {}
+  const merged = { ...DEFAULTS }
+  for (const key of Object.keys(DEFAULTS)) {
+    const value = raw[key]
+    if (value === undefined) continue
+    merged[key] = value
+  }
+  if (!Number.isFinite(merged.maxInlineBytes) || merged.maxInlineBytes <= 0) {
+    merged.maxInlineBytes = DEFAULTS.maxInlineBytes
+  }
+  if (!Array.isArray(merged.onlyModels)) merged.onlyModels = []
 
+  const logger =
+    typeof ctx?.logger === 'function'
+      ? ctx.logger('video-url')
+      : { info: (msg) => console.log(`[video-url] ${msg}`) }
+  const log = merged.debug ? (msg) => logger.info(msg) : () => {}
+
+  const delegate = captureFetchDelegate()
   const wrapped = async function videoUrlFetch(input, init) {
     const body = init?.body
     if (typeof body === 'string' && body.includes('messages')) {
@@ -450,15 +549,16 @@ export function apply(ctx, config = {}) {
         log(`rewrite failed, forwarding original: ${error?.message ?? error}`)
       }
     }
-    return previousFetch.call(globalThis, input, init)
+    const target = typeof delegate === 'function' ? delegate : globalThis.fetch
+    return target.call(globalThis, input, init)
   }
   Object.defineProperty(wrapped, 'name', { value: 'videoUrlFetch' })
 
   const dispose = installFetchWrapper(wrapped)
   log(`installed on outgoing fetch (maxInlineBytes=${String(merged.maxInlineBytes)})`)
 
-  if (ctx && typeof ctx.on === 'function') {
-    ctx.on('dispose', dispose)
+  if (ctx && typeof ctx.effect === 'function') {
+    ctx.effect(() => dispose, 'video-url: fetch wrapper')
   }
   return { dispose }
 }
